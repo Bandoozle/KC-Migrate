@@ -33,6 +33,22 @@ type Project = {
  */
 const FEATURED: Project[] = [
   {
+    title: "Rise & Shine Counselling",
+    industry: "Counselling",
+    objective:
+      "A warm, welcoming website for a Vancouver counselling practice. It sets out individual, couples, youth and ICBC counselling and two specialist programs, introduces the counsellors, and gives every visitor a clear way to book or request a free 15-minute consultation.",
+    delivered: ["Service pages", "Program pages", "Counsellor profiles", "Consultation request form", "Online booking link", "Responsive layout"],
+    href: "https://www.riseandshinecounselling.ca/",
+    host: "riseandshinecounselling.ca",
+    image: { src: "/images/website-projects/rise-and-shine-hero.jpg", alt: "The Rise & Shine Counselling home page: a little light can change everything" },
+    scroll: {
+      src: "/images/website-projects/rise-and-shine-full.jpg",
+      alt: "The full Rise & Shine Counselling home page, from the hero to the consultation request form and footer",
+      width: 1440,
+      height: 7704,
+    },
+  },
+  {
     title: "Class A Heating",
     industry: "HVAC",
     objective:
@@ -93,11 +109,6 @@ const DETAILS: Record<string, { industry: string; objective: string; delivered: 
     objective: "A custom website for an HVAC company that showcases heating and cooling services, promotes rebates and generates leads.",
     delivered: ["Custom website", "Service pages", "Rebates", "Lead generation"],
   },
-  "strueby plumbing": {
-    industry: "Plumbing & heating",
-    objective: "A professional plumbing and heating website with service pages, online quote requests and energy rebate information, designed to convert visitors into qualified leads.",
-    delivered: ["Website", "Service pages", "Online quotes", "Rebate information"],
-  },
 };
 
 function hostOf(href: string | null) {
@@ -110,7 +121,8 @@ function hostOf(href: string | null) {
 }
 
 function projectsFrom(section: ServiceMediaCardSection): Project[] {
-  const seen = new Set<string>(FEATURED.map((project) => project.title.toLowerCase()));
+  // Strueby Plumbing was replaced by Rise & Shine (Dec 2026); the WordPress snapshot still lists it
+  const seen = new Set<string>([...FEATURED.map((project) => project.title.toLowerCase()), "strueby plumbing"]);
   const projects: Project[] = [...FEATURED];
   for (const card of section.cards) {
     if (!card.image?.src || !card.title) continue;
