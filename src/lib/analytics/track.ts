@@ -2,6 +2,7 @@
 
 import {
   FORM_NAMES,
+  AI_CHAT_LEAD_EVENT,
   GENERATE_LEAD_EVENT,
   getGa4Id,
   isAnalyticsEnabled,
@@ -73,11 +74,33 @@ function normalizeLeadPhone(value: string | undefined): string | undefined {
   return undefined;
 }
 
+const sentLeadIds = new Set<string>();
+
+/** A lead id is sent for lookups, never registered in GA4 (every value is different). */
+function leadId(transactionId?: string): string {
+  if (transactionId) return transactionId;
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `lead-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** True the first time an id is seen, so a repeated success handler can't send a second lead. */
+function firstSend(id: string): boolean {
+  if (sentLeadIds.has(id)) return false;
+  sentLeadIds.add(id);
+  return true;
+}
+
 /**
- * One successful submission produces one event.
- * The GTM container listens for `kosick_contact_lead` and its generate_lead
- * tag sends that single event to G-XPYR1CEF3E. A second gtag or dataLayer
- * `generate_lead` would count again.
+ * One successful submission produces one event, and it is sent only after the
+ * server has confirmed the submission (never on click, validation or form_start).
+ * Contact: dataLayer `kosick_contact_lead` carries lead_type "form" and lead_id.
+ * The GTM container listens for it and its GA4 tags send form_submission and
+ * generate_lead (both with lead_type "form") to G-XPYR1CEF3E, plus the Ads
+ * conversion. A second gtag or dataLayer `generate_lead` would count again.
+ * AI chat: gtag `ai_chat_submission` and `generate_lead`, both with lead_type
+ * "ai_chat", so reports classify the lead and see generate_lead as a repeat.
  * The newsletter sends `kosick_newsletter_signup`, the event the container's
  * Kadence listener pushes on WordPress; a signup is not a lead.
  * Other forms have no GTM lead trigger, so they send one gtag event only.
@@ -89,12 +112,16 @@ export function trackFormSuccess(
   if (!isAnalyticsEnabled()) return;
 
   if (formName === FORM_NAMES.contact) {
+    const id = leadId(details.transactionId);
+    if (!firstSend(id)) return;
     pushDataLayer({
       event: "kosick_contact_lead",
       kb_form_id: details.formId || "kb-adv-form-11283-cpt-id",
       lead_email: normalizeLeadEmail(details.email),
       lead_phone: normalizeLeadPhone(details.phone),
       form_name: formName,
+      lead_type: "form",
+      lead_id: id,
       ...(details.transactionId ? { transaction_id: details.transactionId } : {}),
     });
     return;
@@ -109,10 +136,16 @@ export function trackFormSuccess(
     return;
   }
 
-  gtag("event", GENERATE_LEAD_EVENT, {
+  const id = leadId(details.transactionId);
+  if (!firstSend(id)) return;
+  const params = {
     send_to: getGa4Id(),
     form_name: formName,
-  });
+    lead_type: "ai_chat",
+    lead_id: id,
+  };
+  gtag("event", AI_CHAT_LEAD_EVENT, params);
+  gtag("event", GENERATE_LEAD_EVENT, params);
 }
 
 /**
@@ -139,4 +172,4 @@ export function trackEmailClick(href: string) {
   });
 }
 
-export { FORM_NAMES, GENERATE_LEAD_EVENT };
+export { AI_CHAT_LEAD_EVENT, FORM_NAMES, GENERATE_LEAD_EVENT };

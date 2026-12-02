@@ -21,11 +21,11 @@ The app's job is to push events to the `dataLayer`. The tags are the container's
 
 | What | Page pushes | Container fires |
 | --- | --- | --- |
-| Contact form lead | `kosick_contact_lead`, only after the server accepted the form, with `transaction_id`, `lead_email`, `lead_phone` | Ads conversion `a619CO…`, GA4 `generate_lead` |
+| Contact form lead | `kosick_contact_lead`, only after the server accepted the form, with `transaction_id`, `lead_id`, `lead_type: form`, `lead_email`, `lead_phone` | Ads conversion `a619CO…` (unchanged), GA4 `form_submission` and `generate_lead`, both with `lead_type=form` (see `GTM_LEAD_CONTRACT_SETUP.md`) |
 | Call click | `phone_click` (informational) | A link-click trigger on `tel:`: Ads `ZX2WCM…`, GA4 `phone_click` |
 | Email click | `email_click` (informational) | A link-click trigger on `mailto:`: Ads `vL_HCO…`, GA4 `email_click` |
 | Newsletter signup | `kosick_newsletter_signup` | Nothing (not a lead) |
-| Chat lead | One GA4 `generate_lead` command | Unchanged; the chat never triggers the form conversion |
+| Chat lead | Two GA4 commands after the chat saved the visitor's details: `ai_chat_submission` and `generate_lead`, both with `lead_type=ai_chat` and the same `lead_id` | The chat never triggers the form conversion, and Ads conversions are unchanged |
 
 `window.gtag` (Google's standard `dataLayer.push(arguments)` stub) is defined in the snippet that starts GTM. GTM does not create one; WordPress had one only because Site Kit loaded `gtag.js` beside GTM. Nothing depends on it.
 

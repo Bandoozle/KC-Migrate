@@ -110,7 +110,18 @@ describe("the contact lead event the container's conversion tags read", () => {
     assert.equal(lead.lead_email, "a@b.co");
     assert.equal(lead.lead_phone, "+16045550100");
     assert.equal(lead.form_name, track.FORM_NAMES.contact);
+    assert.equal(lead.lead_type, "form", "the tracking contract's lead_type");
+    assert.ok(typeof lead.lead_id === "string" && lead.lead_id.length > 8, "a lead id for lookups, generated when the form has none");
     assert.ok(!("transaction_id" in lead), "no transaction id unless the form supplies one");
+  });
+
+  it("sends one lead per submission id, even if the success handler runs twice", () => {
+    const win = page();
+    const details = { email: "a@b.co", transactionId: "dup-0001-aaaa-bbbb" };
+    track.trackFormSuccess(track.FORM_NAMES.contact, details);
+    track.trackFormSuccess(track.FORM_NAMES.contact, details);
+    assert.equal(win.dataLayer.filter((e) => e.event === "kosick_contact_lead").length, 1);
+    assert.equal(win.dataLayer[0].lead_id, "dup-0001-aaaa-bbbb");
   });
 
   it("adds the submission id as transaction_id when the form supplies it, for the container to use as a Transaction ID", () => {
@@ -136,14 +147,27 @@ describe("the contact lead event the container's conversion tags read", () => {
     assert.ok(!("transaction_id" in win.dataLayer[0]));
   });
 
-  it("the chat lead keeps exactly the one GA4 generate_lead command it had, with no personal data", () => {
+  it("the chat lead sends ai_chat_submission and generate_lead, both tagged lead_type ai_chat, with no personal data", () => {
     const win = page({ stub: true });
     track.trackFormSuccess(track.FORM_NAMES.chatLead);
-    assert.equal(win.dataLayer.length, 1);
-    assert.ok(isCommand(win.dataLayer[0]));
-    assert.deepEqual([win.dataLayer[0][0], win.dataLayer[0][1]], ["event", "generate_lead"]);
-    assert.equal(win.dataLayer[0][2].form_name, track.FORM_NAMES.chatLead);
-    assert.equal(win.dataLayer[0][2].send_to, "G-XPYR1CEF3E");
+    assert.equal(win.dataLayer.length, 2);
+    assert.ok(win.dataLayer.every(isCommand));
+    assert.deepEqual(win.dataLayer.map((c) => [c[0], c[1]]), [["event", "ai_chat_submission"], ["event", "generate_lead"]]);
+    for (const command of win.dataLayer) {
+      assert.equal(command[2].form_name, track.FORM_NAMES.chatLead);
+      assert.equal(command[2].send_to, "G-XPYR1CEF3E");
+      assert.equal(command[2].lead_type, "ai_chat");
+      assert.ok(typeof command[2].lead_id === "string" && command[2].lead_id.length > 8);
+      assert.ok(!JSON.stringify(command[2]).includes("@"), "no personal data");
+    }
+    assert.equal(win.dataLayer[0][2].lead_id, win.dataLayer[1][2].lead_id, "both events describe the same lead");
+  });
+
+  it("never sends the contact form's lead_type from the chat, or form_start from anywhere", () => {
+    const win = page({ stub: true });
+    track.trackFormSuccess(track.FORM_NAMES.chatLead);
+    track.trackFormSuccess(track.FORM_NAMES.contact, { email: "a@b.co", transactionId: "ft-0001-aaaa-bbbb" });
+    assert.ok(!JSON.stringify(win.dataLayer).includes("form_start"));
   });
 
   it("tel: and mailto: clicks still push only the informational events: the container's link triggers count them", () => {

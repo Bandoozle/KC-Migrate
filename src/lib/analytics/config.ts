@@ -12,6 +12,9 @@ export const KOSICK_GOOGLE_ADS_ID = "AW-785313466";
 /** Existing WP lead-conversion event (Kadence success snippet). */
 export const GENERATE_LEAD_EVENT = "generate_lead" as const;
 
+/** AI chat lead (the KC Analytics tracking contract name). */
+export const AI_CHAT_LEAD_EVENT = "ai_chat_submission" as const;
+
 export const FORM_NAMES = {
   contact: "Kosick Contact Form",
   newsletter: "Kosick Newsletter Form",
