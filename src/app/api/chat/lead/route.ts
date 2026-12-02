@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { relayToWordPress } from "@/lib/wordpress-relay";
 import { RATE_LIMITS, rateLimited } from "@/lib/rate-limit";
+import { cleanSessionId, readLeadConfirmation } from "@/lib/chat-lead";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
@@ -48,7 +49,7 @@ export async function POST(request: Request) {
     message: clean(body.message, 4000),
     transcript: Array.isArray(body.transcript) ? body.transcript.slice(-40) : [],
     pageUrl: clean(body.pageUrl, 500),
-    sessionId: clean(body.sessionId, 120),
+    sessionId: cleanSessionId(body.sessionId) ?? "",
   };
 
   const result = await relayToWordPress({
@@ -64,5 +65,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: result.error }, { status: result.status });
   }
 
-  return NextResponse.json({ ok: true, ...result.data });
+  // `lead` is present only when the backend confirms the lead is stored; the browser tracks on that alone
+  const lead = readLeadConfirmation(result.data, "form");
+  return NextResponse.json({ ok: true, ...result.data, lead });
 }

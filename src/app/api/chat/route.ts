@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { relayToWordPress } from "@/lib/wordpress-relay";
 import { RATE_LIMITS, rateLimited } from "@/lib/rate-limit";
+import { cleanSessionId, readLeadConfirmation } from "@/lib/chat-lead";
 
 export const runtime = "nodejs";
 // The plugin waits up to 30s on its AI call; leave room for the relay timeout below
@@ -50,10 +51,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "messages required." }, { status: 400 });
   }
 
-  const sessionId =
-    typeof body.sessionId === "string" && body.sessionId.length < 120
-      ? body.sessionId
-      : undefined;
+  const sessionId = cleanSessionId(body.sessionId);
   const pageUrl =
     typeof body.pageUrl === "string" && body.pageUrl.length < 500
       ? body.pageUrl
@@ -82,5 +80,7 @@ export async function POST(request: Request) {
     );
   }
 
-  return NextResponse.json({ reply, cta: result.data.cta ?? null });
+  // Present only when the backend confirms it stored a lead during this conversation
+  const lead = readLeadConfirmation(result.data, "conversation");
+  return NextResponse.json({ reply, cta: result.data.cta ?? null, ...(lead ? { lead } : {}) });
 }

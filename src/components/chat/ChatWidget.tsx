@@ -8,7 +8,8 @@ import {
   useRef,
   useState,
 } from "react";
-import { FORM_NAMES, trackFormSuccess } from "@/lib/analytics/track";
+import { trackAiChatEngagement, trackAiChatLead } from "@/lib/analytics/track";
+import { type ChatLeadConfirmation, cleanSessionId } from "@/lib/chat-lead";
 import { localMediaUrl } from "@/lib/media";
 import "@/styles/aca-widget.css";
 
@@ -120,8 +121,8 @@ export function ChatWidget({ config = DEFAULT_CONFIG }: { config?: Partial<ChatW
               ),
             );
           }
-          if (parsed.sessionId) setSessionId(parsed.sessionId);
-          else setSessionId(newSessionId());
+          // The plugin accepts 8 to 64 letters, digits and hyphens: anything else is replaced
+          setSessionId(cleanSessionId(parsed.sessionId) ?? newSessionId());
         } else {
           setSessionId(newSessionId());
         }
@@ -167,12 +168,19 @@ export function ChatWidget({ config = DEFAULT_CONFIG }: { config?: Partial<ChatW
   }
 
   function toggleOpen() {
-    if (!open && messages.length === 0) {
-      setMessages([{ role: "assistant", content: cfg.greeting }]);
+    if (!open) {
+      if (messages.length === 0) setMessages([{ role: "assistant", content: cfg.greeting }]);
+      trackAiChatEngagement("ai_chat_open", sessionId);
     }
     setOpen((v) => !v);
     setTeaserVisible(false);
     setMenuOpen(false);
+  }
+
+  function openFromTeaser() {
+    dismissTeaser();
+    trackAiChatEngagement("ai_chat_open", sessionId);
+    setOpen(true);
   }
 
   async function trackOutcome(outcome: string) {
@@ -199,6 +207,7 @@ export function ChatWidget({ config = DEFAULT_CONFIG }: { config?: Partial<ChatW
     setMessages(nextMessages);
     setInput("");
     setBusy(true);
+    trackAiChatEngagement("ai_chat_start", sessionId);
 
     try {
       const response = await fetch("/api/chat/", {
@@ -213,6 +222,7 @@ export function ChatWidget({ config = DEFAULT_CONFIG }: { config?: Partial<ChatW
       const data = (await response.json().catch(() => null)) as {
         reply?: string;
         cta?: ChatCta;
+        lead?: ChatLeadConfirmation | null;
         error?: string;
       } | null;
 
@@ -232,6 +242,10 @@ export function ChatWidget({ config = DEFAULT_CONFIG }: { config?: Partial<ChatW
         { role: "assistant", content: data?.reply || "" },
       ]);
       setLastCta((data?.cta as ChatCta) || null);
+      // A lead captured in the conversation: tracked only when the backend confirmed it was stored
+      if (data?.lead?.confirmed === true) {
+        trackAiChatLead({ leadId: data.lead.leadId, mode: "conversation", aliases: data.lead.aliases });
+      }
     } catch {
       setMessages((prev) => [
         ...prev,
@@ -287,15 +301,9 @@ export function ChatWidget({ config = DEFAULT_CONFIG }: { config?: Partial<ChatW
             role="button"
             tabIndex={0}
             aria-label="Open chat"
-            onClick={() => {
-              dismissTeaser();
-              setOpen(true);
-            }}
+            onClick={openFromTeaser}
             onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                dismissTeaser();
-                setOpen(true);
-              }
+              if (e.key === "Enter" || e.key === " ") openFromTeaser();
             }}
           >
             <button
@@ -538,13 +546,17 @@ function LeadModal({
       });
       const result = (await response.json().catch(() => null)) as {
         error?: string;
+        lead?: ChatLeadConfirmation | null;
       } | null;
       if (!response.ok) {
         setError(result?.error || "Something went wrong.");
         setStatus("error");
         return;
       }
-      trackFormSuccess(FORM_NAMES.chatLead);
+      // The visitor sees success either way; analytics counts a lead only when the backend confirmed it
+      if (result?.lead?.confirmed === true) {
+        trackAiChatLead({ leadId: result.lead.leadId, mode: "form", aliases: result.lead.aliases });
+      }
       setStatus("success");
       window.setTimeout(onSuccess, 1200);
     } catch {

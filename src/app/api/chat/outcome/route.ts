@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { relayToWordPress } from "@/lib/wordpress-relay";
 import { RATE_LIMITS, rateLimited } from "@/lib/rate-limit";
+import { cleanSessionId } from "@/lib/chat-lead";
 
 export const runtime = "nodejs";
 
@@ -17,8 +18,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid JSON." }, { status: 400 });
   }
 
-  const sessionId =
-    typeof body.sessionId === "string" ? body.sessionId.slice(0, 120) : "";
+  const sessionId = cleanSessionId(body.sessionId) ?? "";
   const outcome =
     typeof body.outcome === "string" ? body.outcome.slice(0, 80) : "";
   if (!sessionId || !outcome) {
