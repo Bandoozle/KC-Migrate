@@ -1,4 +1,4 @@
-import { emailMode, mailSettings, resendConfig } from "@/lib/forms/config";
+import { emailMode, mailSettings, resendConfig, type EmailMode } from "@/lib/forms/config";
 import type { KadenceFormDefinition } from "@/lib/wordpress/kadence-forms";
 
 /**
@@ -29,7 +29,7 @@ const AUTORESPONSE_LINES = [
   "Phone: 604.925.5800",
 ];
 
-type Email = {
+export type Email = {
   to: string[];
   bcc?: string[];
   replyTo?: string;
@@ -90,12 +90,13 @@ export function autoresponseEmail(kind: FormKind, visitorEmail: string): Email {
  * Sends through Resend. In test mode every recipient becomes FORMS_TEST_TO and the
  * subject is marked, so Preview deployments never email info@ or a visitor.
  * The idempotency key makes a retried send a no-op if the first one went through.
+ * `mode` lets another feature use its own switch (the chat leads use CHAT_LEADS_EMAIL);
+ * the forms use FORMS_EMAIL.
  */
-export async function sendEmail(email: Email, idempotencyKey: string): Promise<SendResult> {
-  const mode = emailMode();
+export async function sendEmail(email: Email, idempotencyKey: string, mode: EmailMode = emailMode()): Promise<SendResult> {
   const resend = resendConfig();
   const { from, testTo } = mailSettings();
-  if (mode === "off") return { ok: false, error: "Email sending is off (FORMS_EMAIL)." };
+  if (mode === "off") return { ok: false, error: "Email sending is off." };
   if (!resend) return { ok: false, error: "RESEND_API_KEY is not set." };
   if (mode === "test" && !testTo) return { ok: false, error: "FORMS_TEST_TO is not set." };
 

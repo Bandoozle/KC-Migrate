@@ -1,7 +1,10 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { relayToWordPress } from "@/lib/wordpress-relay";
 import { RATE_LIMITS, rateLimited } from "@/lib/rate-limit";
 import { cleanSessionId, readLeadConfirmation } from "@/lib/chat-lead";
+import { cleanPageUrl, cleanTranscript, extractContact } from "@/lib/chat-leads/details";
+import { chatLeadNotificationsEnabled, chatLeadRelayHeaders, recordChatLead, websiteOwnsLeadEmail } from "@/lib/chat-leads/notify";
+import { clientIp, hashIp } from "@/lib/forms/spam";
 
 export const runtime = "nodejs";
 // The plugin waits up to 30s on its AI call; leave room for the relay timeout below
@@ -65,6 +68,8 @@ export async function POST(request: Request) {
       "Sorry, the assistant is not available right now. Please try again in a moment, or call us at 604-925-5800.",
     exposeServerErrors: true,
     label: "chat",
+    // Live chat lead emails: asks WordPress to leave the lead email to the website
+    headers: chatLeadRelayHeaders(),
   });
 
   if (!result.ok) {
@@ -82,5 +87,28 @@ export async function POST(request: Request) {
 
   // Present only when the backend confirms it stored a lead during this conversation
   const lead = readLeadConfirmation(result.data, "conversation");
+
+  // Email the team (CHAT_LEADS_EMAIL). The plugin repeats a lead's id on every later reply, so the
+  // visitor's message is passed only with the reply that captured the lead; later replies refresh
+  // the stored transcript, and a detail the visitor first gives later is sent as an update.
+  if (lead && chatLeadNotificationsEnabled() && websiteOwnsLeadEmail(result.handoff, lead)) {
+    const captured = result.data.lead_captured === true || result.data.leadSaved === true;
+    const transcript = cleanTranscript([...messages, { role: "assistant", content: reply }]);
+    const lastUserMessage = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+    const ipHash = hashIp(clientIp(request));
+    after(() =>
+      recordChatLead({
+        confirmation: lead,
+        ...extractContact(transcript),
+        businessName: "",
+        message: captured ? lastUserMessage.trim() : "",
+        pageUrl: cleanPageUrl(pageUrl),
+        sessionId: sessionId ?? "",
+        transcript,
+        ipHash,
+      }),
+    );
+  }
+
   return NextResponse.json({ reply, cta: result.data.cta ?? null, ...(lead ? { lead } : {}) });
 }

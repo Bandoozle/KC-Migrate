@@ -1,7 +1,10 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { relayToWordPress } from "@/lib/wordpress-relay";
 import { RATE_LIMITS, rateLimited } from "@/lib/rate-limit";
 import { cleanSessionId, readLeadConfirmation } from "@/lib/chat-lead";
+import { cleanPageUrl, cleanTranscript } from "@/lib/chat-leads/details";
+import { chatLeadNotificationsEnabled, chatLeadRelayHeaders, recordChatLead, websiteOwnsLeadEmail } from "@/lib/chat-leads/notify";
+import { clientIp, hashIp } from "@/lib/forms/spam";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
@@ -59,6 +62,8 @@ export async function POST(request: Request) {
     fallbackError:
       "We could not send your details just now. Please try again, or call us at 604-925-5800.",
     label: "lead",
+    // Live chat lead emails: asks WordPress to leave the lead email to the website
+    headers: chatLeadRelayHeaders(),
   });
 
   if (!result.ok) {
@@ -67,5 +72,26 @@ export async function POST(request: Request) {
 
   // `lead` is present only when the backend confirms the lead is stored; the browser tracks on that alone
   const lead = readLeadConfirmation(result.data, "form");
+
+  // Email the team (CHAT_LEADS_EMAIL): a new lead, or the updated details of the lead this
+  // visitor's conversation already created (the plugin answers with the same lead id)
+  if (lead && chatLeadNotificationsEnabled() && websiteOwnsLeadEmail(result.handoff, lead)) {
+    const ipHash = hashIp(clientIp(request));
+    after(() =>
+      recordChatLead({
+        confirmation: lead,
+        name: payload.name,
+        email: payload.email,
+        phone: payload.phone,
+        businessName: payload.business_name,
+        message: payload.message,
+        pageUrl: cleanPageUrl(payload.pageUrl),
+        sessionId: payload.sessionId,
+        transcript: cleanTranscript(body.transcript),
+        ipHash,
+      }),
+    );
+  }
+
   return NextResponse.json({ ok: true, ...result.data, lead });
 }
