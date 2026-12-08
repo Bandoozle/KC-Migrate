@@ -7,10 +7,10 @@ import {
   type LeadForEmail,
 } from "@/lib/chat-leads/email";
 import { cleanTranscript, type ChatTurn } from "@/lib/chat-leads/details";
-import { chatLeadMailSettings, chatLeadsEmailMode, chatLeadsHandoffSecret } from "@/lib/forms/config";
+import { chatLeadMailSettings, chatLeadsEmailMode, chatLeadsHandoffSecret, deploymentEnvironment } from "@/lib/forms/config";
 import { sendEmail } from "@/lib/forms/email";
 import { callRpc, storeEnabled } from "@/lib/forms/store";
-import { HANDOFF_HEADER } from "@/lib/chat-leads/handoff-header";
+import { HANDOFF_ENV_HEADER, HANDOFF_HEADER } from "@/lib/chat-leads/handoff-header";
 
 /**
  * AI chat lead notifications through Supabase and Resend (Kosick only; the staging WordPress
@@ -76,9 +76,20 @@ export function chatLeadNotificationsEnabled(): boolean {
   return chatLeadsEmailMode() !== "off";
 }
 
-/** Headers for the chat relay: the handoff secret, in live mode only. */
+/**
+ * This deployment's environment, stored on every row and passed to every function that sends,
+ * alerts or recovers, so Production and Preview never act on each other's leads in the shared
+ * database. Live mode requires production or preview (chatLeadsReadiness).
+ */
+function environment(): string {
+  return deploymentEnvironment() ?? "development";
+}
+
+/** Headers for the chat relay: the handoff secret and this environment, in live mode only. */
 export function chatLeadRelayHeaders(): Record<string, string> {
-  return chatLeadsEmailMode() === "live" ? { [HANDOFF_HEADER]: chatLeadsHandoffSecret() } : {};
+  return chatLeadsEmailMode() === "live"
+    ? { [HANDOFF_HEADER]: chatLeadsHandoffSecret(), [HANDOFF_ENV_HEADER]: environment() }
+    : {};
 }
 
 /**
@@ -148,6 +159,7 @@ export async function recordChatLead(input: ChatLeadInput): Promise<void> {
       p_session_id: input.sessionId.slice(0, 64),
       p_transcript: input.transcript,
       p_ip_hash: input.ipHash,
+      p_environment: environment(),
     };
     let row: { id: string; notify: boolean } | null = null;
     for (let attempt = 0; attempt <= RECORD_RETRY_MS.length && !row; attempt += 1) {
@@ -173,6 +185,7 @@ async function deliverDue(id: string | null, limit = 25): Promise<{ sent: number
     p_id: id,
     p_limit: limit,
     p_max_attempts: MAX_ATTEMPTS,
+    p_environment: environment(),
   });
   for (const row of Array.isArray(claimed) ? claimed : []) {
     const sent = await sendEmail(
@@ -293,7 +306,8 @@ const text = (value: unknown, max: number) => (typeof value === "string" ? value
  */
 async function reconcileFromWordPress(): Promise<{ recovered: number; status: "ok" | "skipped" | "failed" }> {
   if (chatLeadsEmailMode() !== "live") return { recovered: 0, status: "skipped" };
-  const listed = (await handoffRequest("GET", "leads?older_than=180&days=7")) as { leads?: HandedOverLead[] } | null;
+  // Only the leads this environment handed over: a Preview test's leads are never production's
+  const listed = (await handoffRequest("GET", `leads?older_than=180&days=7&env=${environment()}`)) as { leads?: HandedOverLead[] } | null;
   if (!listed || !Array.isArray(listed.leads)) return { recovered: 0, status: "failed" };
 
   let recovered = 0;
@@ -317,6 +331,7 @@ async function reconcileFromWordPress(): Promise<{ recovered: number; status: "o
       p_session_id: text(lead.session_id, 64),
       p_transcript: cleanTranscript(lead.transcript),
       p_notified_email_id: text(lead.website_email_id, 100) || null,
+      p_environment: environment(),
     });
     const action = Array.isArray(result) ? result[0]?.action : null;
     if (action === "inserted" || action === "inserted_notified") {
@@ -346,7 +361,7 @@ export async function retryChatLeadNotifications(): Promise<ChatLeadRetrySummary
   summary.failed = delivered.failed;
 
   const { alertTo } = chatLeadMailSettings();
-  const exhausted = await callRpc<LeadRow[]>("chat_lead_take_alerts", { p_max_attempts: MAX_ATTEMPTS });
+  const exhausted = await callRpc<LeadRow[]>("chat_lead_take_alerts", { p_max_attempts: MAX_ATTEMPTS, p_environment: environment() });
   for (const row of Array.isArray(exhausted) ? exhausted : []) {
     const sent = await sendEmail(
       chatLeadAlertEmail(row, alertTo, row.notification_attempts, row.last_error, wordpressUrl()),
@@ -358,7 +373,7 @@ export async function retryChatLeadNotifications(): Promise<ChatLeadRetrySummary
     else await callRpc("chat_lead_alert_failed", { p_id: row.id, p_kind: "notification" });
   }
 
-  const doubtful = await callRpc<LeadRow[]>("chat_lead_take_delivery_alerts", { p_after: "2 hours" });
+  const doubtful = await callRpc<LeadRow[]>("chat_lead_take_delivery_alerts", { p_after: "2 hours", p_environment: environment() });
   for (const row of Array.isArray(doubtful) ? doubtful : []) {
     const sent = await sendEmail(
       chatLeadDeliveryAlertEmail(row, alertTo, row.delivery_status, wordpressUrl()),

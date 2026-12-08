@@ -174,6 +174,7 @@ const recordArgs = (key, overrides = {}) => ({
   p_session_id: "s1",
   p_transcript: [{ role: "user", content: "hi" }],
   p_ip_hash: null,
+  p_environment: "production",
   ...overrides,
 });
 
@@ -193,7 +194,7 @@ async function drain(db, keys, senders = 8) {
     await together(
       Array.from({ length: senders }, () => async () => {
         for (;;) {
-          const rows = await db.rpc("chat_lead_claim", { p_id: null, p_limit: 5, p_max_attempts: 6 });
+          const rows = await db.rpc("chat_lead_claim", { p_id: null, p_limit: 5, p_max_attempts: 6, p_environment: "production" });
           const mine = rows.filter((r) => keys.includes(r.lead_key));
           if (rows.length === 0) return;
           for (const row of rows) {
@@ -280,7 +281,7 @@ async function run(db) {
           db.rpc("chat_lead_reconcile", {
             p_lead_key: key, p_wp_post_id: null, p_mode: "conversation", p_created_at: null, p_name: "At", p_email: "jane@example.com",
             p_phone: "604-555-0100", p_business_name: "", p_message: "Quote please", p_page_url: "", p_session_id: "s1",
-            p_transcript: [], p_notified_email_id: null,
+            p_transcript: [], p_notified_email_id: null, p_environment: "production",
           }),
       ]),
     );
@@ -298,10 +299,10 @@ async function run(db) {
     await together(keys.map((key) => () => db.rpc("chat_lead_record", recordArgs(key))));
     for (let attempt = 0; attempt < 6; attempt += 1) {
       await db.makeDue(keys);
-      const claimed = (await db.rpc("chat_lead_claim", { p_id: null, p_limit: 100, p_max_attempts: 6 })).filter((r) => keys.includes(r.lead_key));
+      const claimed = (await db.rpc("chat_lead_claim", { p_id: null, p_limit: 100, p_max_attempts: 6, p_environment: "production" })).filter((r) => keys.includes(r.lead_key));
       await together(claimed.map((row) => () => db.rpc("chat_lead_finish", { p_id: row.id, p_version: row.details_version, p_ok: false, p_email_id: null, p_error: "test" })));
     }
-    const takers = await together(Array.from({ length: 5 }, () => () => db.rpc("chat_lead_take_alerts", { p_max_attempts: 6 })));
+    const takers = await together(Array.from({ length: 5 }, () => () => db.rpc("chat_lead_take_alerts", { p_max_attempts: 6, p_environment: "production" })));
     const taken = takers.flatMap((r) => r.value ?? []).filter((row) => keys.includes(row.lead_key));
     check("5 retry jobs taking alerts at once: each lead alerted once", taken.length === 20 && new Set(taken.map((r) => r.id)).size === 20, `${taken.length}`);
   }

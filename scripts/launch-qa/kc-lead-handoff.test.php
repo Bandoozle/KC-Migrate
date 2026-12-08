@@ -231,6 +231,22 @@ $list = KC_Lead_Handoff::list_leads( new WP_REST_Request( '/kc-lead-handoff/v1/l
 $listed = $list->data['leads'][ array_search( $handed, array_column( $list->data['leads'], 'wp_post_id' ), true ) ];
 check( 'listed lead carries the website email id', '4ef9a417-02e9-4d39-ad75-9611e0fcc33c' === $listed['website_email_id'] );
 
+// Environments: a Preview test's leads are never listed for production
+$GLOBALS['mail_sent'] = array();
+rest( '/aca/v1/chat', $good + array( 'X-Kosick-Lead-Handoff-Env' => 'preview' ), function () use ( &$preview ) { $preview = aca_create_lead( 'Previewtest' ); return new WP_REST_Response( array( 'lead_id' => public_id( $preview ) ) ); } );
+check( 'preview handoff: WordPress does not email the lead either', count( $GLOBALS['mail_sent'] ) === 0 );
+check( 'preview handoff: lead marked preview', 'preview' === get_post_meta( $preview, '_kc_handoff_env' ) );
+check( 'production handoff without the env header: marked production', 'production' === get_post_meta( $handed, '_kc_handoff_env' ) );
+rest( '/aca/v1/chat', $good + array( 'X-Kosick-Lead-Handoff-Env' => 'staging-or-anything' ), function () use ( &$odd ) { $odd = aca_create_lead( 'Oddenv' ); return new WP_REST_Response( array( 'lead_id' => public_id( $odd ) ) ); } );
+check( 'an unknown env value counts as production', 'production' === get_post_meta( $odd, '_kc_handoff_env' ) );
+$prod_list    = array_column( KC_Lead_Handoff::list_leads( new WP_REST_Request( '/l', $good, array( 'older_than' => 0, 'days' => 7, 'env' => 'production' ) ) )->data['leads'], 'wp_post_id' );
+$preview_list = KC_Lead_Handoff::list_leads( new WP_REST_Request( '/l', $good, array( 'older_than' => 0, 'days' => 7, 'env' => 'preview' ) ) )->data['leads'];
+check( 'production list excludes the preview lead', ! in_array( $preview, $prod_list, true ) && in_array( $handed, $prod_list, true ) );
+check( 'preview list has only the preview lead', array( $preview ) === array_column( $preview_list, 'wp_post_id' ) && 'preview' === $preview_list[0]['env'] );
+unset( $GLOBALS['meta'][ $handed ]['_kc_handoff_env'] );
+$prod_list = array_column( KC_Lead_Handoff::list_leads( new WP_REST_Request( '/l', $good, array( 'older_than' => 0, 'days' => 7 ) ) )->data['leads'], 'wp_post_id' );
+check( 'a lead without an env (or no env asked) counts as production', in_array( $handed, $prod_list, true ) );
+
 // Settings
 update_option( 'kc_lead_handoff_secret', $secret );
 $GLOBALS['settings_errors'] = array();

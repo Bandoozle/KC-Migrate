@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
-import { cronSecret } from "@/lib/forms/config";
+import { cronSecret, deploymentEnvironment } from "@/lib/forms/config";
 import { retryChatLeadNotifications } from "@/lib/chat-leads/notify";
 import { retryPendingDeliveries } from "@/lib/forms/submit";
 
@@ -24,7 +24,12 @@ export async function GET(request: Request) {
   if (!authorized(request, secret)) {
     return NextResponse.json({ ok: false, error: "Unauthorized." }, { status: 401 });
   }
-  const forms = await retryPendingDeliveries();
+  // Preview deployments share production's Supabase database: a Preview must never re-send or
+  // re-relay production's contact and newsletter submissions. pg_cron calls production only.
+  const forms =
+    deploymentEnvironment() === "preview"
+      ? { skipped: "Contact and newsletter retries run in production only." }
+      : await retryPendingDeliveries();
   // AI chat lead emails (src/lib/chat-leads/); a no-op while CHAT_LEADS_EMAIL is off
   const chatLeads = await retryChatLeadNotifications().catch((error) => {
     console.error(`[chat-leads] retry failed: ${error instanceof Error ? error.message : "unknown"}`);

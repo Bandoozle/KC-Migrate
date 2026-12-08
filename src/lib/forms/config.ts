@@ -74,6 +74,19 @@ function requestedChatLeadsMode(): EmailMode {
 
 export type ChatLeadsReadiness = { requested: EmailMode; mode: EmailMode; missing: string[] };
 
+export type DeploymentEnvironment = "production" | "preview" | "development";
+
+/**
+ * The Vercel environment this deployment runs in (VERCEL_ENV, set by Vercel). Production and
+ * Preview share one Supabase database, so chat lead rows are tagged with it and each environment
+ * sends, alerts and recovers only its own. Null when it is not a known value.
+ */
+export function deploymentEnvironment(): DeploymentEnvironment | null {
+  const value = env("VERCEL_ENV").toLowerCase();
+  if (value === "production" || value === "preview" || value === "development") return value;
+  return value ? null : "development";
+}
+
 const HANDOFF_SECRET_MIN = 32;
 
 /**
@@ -88,6 +101,8 @@ export function chatLeadsReadiness(): ChatLeadsReadiness {
   if (!resendConfig()) missing.push("RESEND_API_KEY");
   if (requested === "test" && !env("FORMS_TEST_TO")) missing.push("FORMS_TEST_TO");
   if (requested === "live") {
+    const environment = deploymentEnvironment();
+    if (environment !== "production" && environment !== "preview") missing.push("VERCEL_ENV (production or preview)");
     if (!supabaseConfig()) missing.push("SUPABASE_URL and SUPABASE_SECRET_KEY");
     if (!cronSecret()) missing.push("CRON_SECRET");
     if (!resendWebhookSecret()) missing.push("RESEND_WEBHOOK_SECRET");

@@ -25,7 +25,7 @@ const db = await createDatabase();
 let state;
 function reset() {
   // plugin: "handoff" (the handoff plugin is installed with HANDOFF_SECRET) or "absent"
-  state = { emails: [], keys: new Map(), rpc: [], wp: [], resend: "ok", supabase: "ok", plugin: "handoff", wpEmails: 0, headersSeen: [], handedOver: [], notified: [] };
+  state = { emails: [], keys: new Map(), rpc: [], wp: [], resend: "ok", supabase: "ok", plugin: "handoff", wpEmails: 0, headersSeen: [], handedOver: [], notified: [], envSeen: [] };
 }
 reset();
 
@@ -64,6 +64,7 @@ const mock = http.createServer(async (req, res) => {
     const route = url.pathname.endsWith("chat") ? "chat" : "lead";
     state.wp.push(route);
     state.headersSeen.push(given ?? null);
+    state.envSeen.push(req.headers["x-kosick-lead-handoff-env"] ?? null);
     const answer = route === "chat" ? pluginChat(JSON.parse(raw)) : pluginLead(JSON.parse(raw));
     const handoff = state.plugin === "handoff" && given === HANDOFF_SECRET;
     // As the plugins do: a new lead is emailed by WordPress unless it was handed over
@@ -78,7 +79,7 @@ const mock = http.createServer(async (req, res) => {
   if (url.pathname.startsWith("/wp-json/kc-lead-handoff/v1/")) {
     if (state.plugin !== "handoff" || given !== HANDOFF_SECRET) return send(res, 401, { code: "rest_forbidden" });
     if (url.pathname.endsWith("/leads")) {
-      return send(res, 200, { leads: state.wpListed ?? [] });
+      return send(res, 200, { leads: (state.wpListed ?? []).filter((l) => (l.env ?? "production") === url.searchParams.get("env")) });
     }
     if (url.pathname.endsWith("/notified")) {
       state.notified.push(JSON.parse(raw));
@@ -117,6 +118,7 @@ const BASE_ENV = {
   FORMS_TEST_TO: "qa@kosick.test",
   CRON_SECRET: "test-cron",
   IP_HASH_SECRET: "test-ip",
+  VERCEL_ENV: "production",
 };
 
 let server;
@@ -203,6 +205,7 @@ try {
     check(chat.status === 200 && chat.body.lead?.leadId === LEAD.a, "live: the visitor's answer is unchanged");
     check(await waitFor(() => state.emails.length === 1), "live: the captured conversation lead is emailed once");
     check(state.headersSeen.at(-1) === HANDOFF_SECRET && state.wpEmails === 0 && state.handedOver.includes(LEAD.a), "live: WordPress was handed the email, so it sent none");
+    check(state.envSeen.at(-1) === "production", "live: WordPress is told the lead came from production");
     const first = state.emails[0];
     check(first?.subject === "[Kosick Communications] New chat lead: Jane" && first.to.join() === "info@kosick.com" && first.reply_to === "jane@example.com", "live: subject, recipient and Reply-To", JSON.stringify(first && { s: first.subject, to: first.to, r: first.reply_to }));
     check(["Phone: 604-555-0100", "Email: jane@example.com", "Page: https://www.kosick.com/contact/", "Visitor: I'd like a quote for a website.", "Assistant: Thanks Jane, the team will be in touch."].every((t) => first?.text.includes(t)), "live: the email has the details and the whole conversation, including the reply");
@@ -303,6 +306,32 @@ try {
     const retry = await fetch(`${APP}/api/forms/retry/`, { headers: { authorization: "Bearer test-cron" } }).then((r) => r.json());
     const [recovered] = await db.query("select notification_status, recorded_by from public.chat_leads where lead_key = $1", [LEAD.b]);
     check(retry.chatLeads?.recovered === 1 && state.emails.length === before + 1 && recovered?.notification_status === "sent", "Supabase back: the lead is recorded as already emailed, with no second email", JSON.stringify(retry.chatLeads));
+    state.wpListed = [];
+  }
+  await stop();
+
+  /* ----- 3d. A Preview deployment on the same database ----- */
+  reset();
+  await db.query("delete from public.chat_leads");
+  await start({ CHAT_LEADS_EMAIL: "live", RESEND_WEBHOOK_SECRET: WEBHOOK_SECRET, CHAT_LEADS_WP_HANDOFF_SECRET: HANDOFF_SECRET, CHAT_LEADS_NOTIFY_TO: "tester@kosick.test", VERCEL_ENV: "preview" });
+  {
+    // A production lead waiting for a retry, and a production lead in WordPress's handoff list
+    await db.query(
+      `insert into public.chat_leads (lead_key, first_mode, environment, name, notification_status, notification_attempts, next_attempt_at)
+       values ($1, 'form', 'production', 'Production Visitor', 'failed', 1, now() - interval '1 minute')`,
+      [LEAD.c],
+    );
+    state.wpListed = [{ lead_id: LEAD.d, wp_post_id: 903, mode: "form", created_gmt: new Date(Date.now() - 600_000).toISOString(), name: "Production Recovery", email: "p@example.com", phone: "", message: "", page_url: "", session_id: "", transcript: [], website_email_id: "" }];
+    await post("/api/chat/", conversation());
+    check(await waitFor(() => state.emails.length === 1), "preview: its own lead is emailed");
+    check(state.envSeen.at(-1) === "preview" && state.emails[0]?.to.join() === "tester@kosick.test", "preview: WordPress is told 'preview', and the email goes to the tester");
+    const rpcBefore = state.rpc.length;
+    const retry = await fetch(`${APP}/api/forms/retry/`, { headers: { authorization: "Bearer test-cron" } }).then((r) => r.json());
+    const tablesRead = state.rpc.slice(rpcBefore).filter((n) => n === "contact_submissions" || n === "newsletter_signups");
+    check(typeof retry.skipped === "string" && tablesRead.length === 0, "preview: the retry job never touches production's contact and newsletter rows", JSON.stringify(retry));
+    const [production] = await db.query("select notification_status from public.chat_leads where lead_key = $1", [LEAD.c]);
+    check(production?.notification_status === "failed" && state.emails.length === 1, "preview: the retry job leaves production's chat leads alone");
+    check(retry.chatLeads?.recovered === 0 && (await db.query("select 1 from public.chat_leads where lead_key = $1", [LEAD.d])).length === 0, "preview: recovery ignores production's handed-over leads");
     state.wpListed = [];
   }
   await stop();

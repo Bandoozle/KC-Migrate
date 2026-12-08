@@ -45,7 +45,7 @@ let state;
 const realFetch = globalThis.fetch;
 
 function reset() {
-  state = { emails: [], keys: new Map(), resend: "ok", supabase: "ok", rpcCalls: [], wpLeads: [], wpNotified: [], wordpress: "ok" };
+  state = { emails: [], keys: new Map(), resend: "ok", supabase: "ok", rpcCalls: [], wpLeads: [], wpNotified: [], wordpress: "ok", wpListedEnv: [] };
 }
 
 async function mockFetch(input, init = {}) {
@@ -74,7 +74,10 @@ async function mockFetch(input, init = {}) {
   if (url.host === "staging.kosick.com" && url.pathname.startsWith("/wp-json/kc-lead-handoff/v1/")) {
     if (init.headers?.["X-Kosick-Lead-Handoff"] !== ENV.CHAT_LEADS_WP_HANDOFF_SECRET) return json(401, { code: "rest_forbidden" });
     if (state.wordpress === "down") return json(503, { message: "down" });
-    if (url.pathname.endsWith("/leads")) return json(200, { leads: state.wpLeads });
+    if (url.pathname.endsWith("/leads")) {
+      state.wpListedEnv.push(url.searchParams.get("env"));
+      return json(200, { leads: state.wpLeads.filter((l) => (l.env ?? "production") === url.searchParams.get("env")) });
+    }
     if (url.pathname.endsWith("/notified")) {
       const note = JSON.parse(body);
       state.wpNotified.push(note);
@@ -101,6 +104,7 @@ const ENV = {
   CRON_SECRET: "test-cron",
   RESEND_WEBHOOK_SECRET: "whsec_dGVzdA==",
   CHAT_LEADS_WP_HANDOFF_SECRET: "handoff-secret-0123456789abcdef-0123456789",
+  VERCEL_ENV: "production",
 };
 const ENV_KEYS = [...Object.keys(ENV), "CHAT_LEADS_NOTIFY_TO", "CHAT_LEADS_NOTIFY_BCC", "CHAT_LEADS_ALERT_TO", "FORMS_NOTIFY_BCC"];
 const counts = ({ sent, failed, alerts }) => ({ sent, failed, alerts });
@@ -278,10 +282,10 @@ describe("form leads and form updates after a conversation", () => {
     await notify.recordChatLead(conversationLead(10, { message: "" }));
     // Simulate the race at the database: a sender holds version 1 when the form changes the phone
     await db.query("update public.chat_leads set notification_status = 'pending', notified_version = 0 where lead_key = $1", [`lead_${hex(10)}`]);
-    const [claimed] = await db.rpc("chat_lead_claim", { p_id: (await row(10)).id, p_limit: 1, p_max_attempts: 6 });
+    const [claimed] = await db.rpc("chat_lead_claim", { p_id: (await row(10)).id, p_limit: 1, p_max_attempts: 6, p_environment: "production" });
     await db.rpc("chat_lead_record", {
       p_lead_key: `lead_${hex(10)}`, p_wp_post_id: null, p_mode: "form", p_name: "", p_email: "", p_phone: "250-555-0000",
-      p_business_name: "", p_message: "", p_page_url: "", p_session_id: "", p_transcript: [], p_ip_hash: null,
+      p_business_name: "", p_message: "", p_page_url: "", p_session_id: "", p_transcript: [], p_ip_hash: null, p_environment: "production",
     });
     const finished = await db.rpc("chat_lead_finish", { p_id: claimed.id, p_version: claimed.details_version, p_ok: true, p_email_id: "em_x", p_error: null });
     assert.equal(finished.notification_status, "pending", "the newer version is owed");
@@ -337,7 +341,7 @@ describe("retries, alerts and delivery status", () => {
     await notify.recordChatLead(conversationLead(13, { message: "" }));
     await db.query("update public.chat_leads set notification_status = 'pending', notified_version = 0 where lead_key = $1", [`lead_${hex(13)}`]);
     // A sender claims, sends, then dies before recording the outcome
-    const [claimed] = await db.rpc("chat_lead_claim", { p_id: (await row(13)).id, p_limit: 1, p_max_attempts: 6 });
+    const [claimed] = await db.rpc("chat_lead_claim", { p_id: (await row(13)).id, p_limit: 1, p_max_attempts: 6, p_environment: "production" });
     const email = chatLeadEmail(claimed, { to: ["info@kosick.com"], bcc: [] }, "https://staging.kosick.com");
     await sendEmail(email, `chat_leads:${claimed.id}:v${claimed.details_version}`, "live");
     assert.deepEqual(counts(await notify.retryChatLeadNotifications()), { sent: 0, failed: 0, alerts: 0 }, "the lease is respected");
@@ -359,7 +363,7 @@ describe("retries, alerts and delivery status", () => {
 });
 
 describe("live mode requirements", () => {
-  for (const missing of ["SUPABASE_URL", "CRON_SECRET", "RESEND_WEBHOOK_SECRET", "CHAT_LEADS_WP_HANDOFF_SECRET", "RESEND_API_KEY"]) {
+  for (const missing of ["SUPABASE_URL", "CRON_SECRET", "RESEND_WEBHOOK_SECRET", "CHAT_LEADS_WP_HANDOFF_SECRET", "RESEND_API_KEY", "VERCEL_ENV"]) {
     it(`stays off without ${missing}, so WordPress keeps emailing`, async () => {
       delete process.env[missing];
       assert.equal(notify.chatLeadNotificationsEnabled(), false);
@@ -368,6 +372,13 @@ describe("live mode requirements", () => {
       assert.equal(state.emails.length + state.rpcCalls.length, 0);
     });
   }
+
+  it("stays off when VERCEL_ENV is development or unknown", () => {
+    for (const value of ["development", "staging"]) {
+      process.env.VERCEL_ENV = value;
+      assert.equal(notify.chatLeadNotificationsEnabled(), false, value);
+    }
+  });
 
   it("stays off with a handoff secret under 32 characters", () => {
     process.env.CHAT_LEADS_WP_HANDOFF_SECRET = "short";
@@ -385,8 +396,10 @@ describe("live mode requirements", () => {
 });
 
 describe("one email per lead between WordPress and the website", () => {
-  it("live mode sends the handoff secret to WordPress", () => {
-    assert.deepEqual(notify.chatLeadRelayHeaders(), { "X-Kosick-Lead-Handoff": ENV.CHAT_LEADS_WP_HANDOFF_SECRET });
+  it("live mode sends the handoff secret and this environment to WordPress", () => {
+    assert.deepEqual(notify.chatLeadRelayHeaders(), { "X-Kosick-Lead-Handoff": ENV.CHAT_LEADS_WP_HANDOFF_SECRET, "X-Kosick-Lead-Handoff-Env": "production" });
+    process.env.VERCEL_ENV = "preview";
+    assert.equal(notify.chatLeadRelayHeaders()["X-Kosick-Lead-Handoff-Env"], "preview");
   });
 
   it("emails a lead only when WordPress answered 'accepted'", () => {
@@ -453,7 +466,7 @@ describe("when Supabase is unavailable", () => {
     // The row exists (the database committed) but the website saw a failure and emailed directly
     await db.rpc("chat_lead_record", {
       p_lead_key: `lead_${hex(18)}`, p_wp_post_id: null, p_mode: "conversation", p_name: "Jane", p_email: "jane@example.com",
-      p_phone: "", p_business_name: "", p_message: "", p_page_url: "", p_session_id: "", p_transcript: [], p_ip_hash: null,
+      p_phone: "", p_business_name: "", p_message: "", p_page_url: "", p_session_id: "", p_transcript: [], p_ip_hash: null, p_environment: "production",
     });
     state.wpLeads = [wpLead(18, { website_email_id: "em_direct" })];
     await db.query("update public.chat_leads set next_attempt_at = now() + interval '1 hour' where lead_key = $1", [`lead_${hex(18)}`]);
@@ -498,6 +511,62 @@ describe("when Supabase is unavailable", () => {
     assert.equal(state.wpNotified.length, 0);
     state.supabase = "ok";
     assert.equal((await notify.retryChatLeadNotifications()).reconcile, "skipped");
+  });
+});
+
+describe("Production and Preview share the database", () => {
+  const as = (environment) => { process.env.VERCEL_ENV = environment; };
+
+  it("each environment retries only its own failed leads", async () => {
+    state.resend = "fail";
+    as("preview");
+    await notify.recordChatLead(conversationLead(50));
+    as("production");
+    await notify.recordChatLead(conversationLead(51));
+    state.resend = "ok";
+    await makeDue(50);
+    await makeDue(51);
+    as("production");
+    assert.equal((await notify.retryChatLeadNotifications()).sent, 1);
+    assert.equal((await row(50)).notification_status, "failed", "production left the preview lead alone");
+    assert.equal((await row(51)).notification_status, "sent");
+    as("preview");
+    assert.equal((await notify.retryChatLeadNotifications()).sent, 1);
+    assert.equal((await row(50)).notification_status, "sent");
+    assert.equal((await row(50)).environment, "preview");
+  });
+
+  it("production never alerts about a preview lead, for failures or delivery", async () => {
+    as("preview");
+    state.resend = "fail-except-alerts";
+    await notify.recordChatLead(conversationLead(52));
+    state.resend = "ok";
+    await notify.recordChatLead(conversationLead(53));
+    await db.query("update public.chat_leads set notification_status = 'failed', notification_attempts = 6 where lead_key = $1", [`lead_${hex(52)}`]);
+    await db.query("update public.chat_leads set notified_at = now() - interval '5 hours' where lead_key = $1", [`lead_${hex(53)}`]);
+    const before = state.emails.length;
+    as("production");
+    const summary = await notify.retryChatLeadNotifications();
+    assert.equal(summary.alerts + summary.deliveryAlerts, 0);
+    assert.equal(state.emails.length, before);
+    as("preview");
+    const preview = await notify.retryChatLeadNotifications();
+    assert.equal(preview.alerts, 1);
+    assert.equal(preview.deliveryAlerts, 1);
+  });
+
+  it("recovery asks WordPress only for its own environment's handed-over leads", async () => {
+    state.wpLeads = [wpLead(54, { env: "preview" }), wpLead(55)];
+    as("production");
+    const prod = await notify.retryChatLeadNotifications();
+    assert.equal(prod.recovered, 1);
+    assert.equal(await row(54), undefined, "production did not recover (or email) the preview test lead");
+    assert.equal((await row(55)).environment, "production");
+    as("preview");
+    const preview = await notify.retryChatLeadNotifications();
+    assert.equal(preview.recovered, 1);
+    assert.equal((await row(54)).environment, "preview");
+    assert.deepEqual(state.wpListedEnv, ["production", "preview"]);
   });
 });
 

@@ -8,6 +8,11 @@
 -- the row pending again, so one "updated lead" email follows. The functions below do every
 -- read-modify-write in one statement or transaction, so concurrent requests and the retry job
 -- cannot send the same version twice.
+--
+-- Production and Preview deployments share this database. Every row carries the environment that
+-- recorded it, and the sending, alerting and recovery functions take an environment and touch only
+-- its rows: a Preview's retry never emails a production lead, and production never emails (or
+-- alerts about) a lead a Preview test created.
 
 create table public.chat_leads (
   id                    uuid primary key default gen_random_uuid(),
@@ -18,6 +23,8 @@ create table public.chat_leads (
                         check (lead_key ~ '^(lead_[0-9a-f]{32}|wp-[1-9][0-9]{0,8})$'),
   wp_post_id            integer unique check (wp_post_id > 0),
   first_mode            text not null check (first_mode in ('conversation', 'form')),
+  -- The Vercel environment that recorded the lead (VERCEL_ENV); it alone sends and alerts for it
+  environment           text not null check (environment in ('production', 'preview', 'development')),
   -- 'website': recorded when the chat confirmed it; 'reconciled': recovered later from the
   -- WordPress handoff list (chat_lead_reconcile) because the website had not recorded it
   recorded_by           text not null default 'website' check (recorded_by in ('website', 'reconciled')),
@@ -47,7 +54,7 @@ create table public.chat_leads (
   last_error            text
 );
 
-create index chat_leads_due_idx on public.chat_leads (notification_status, next_attempt_at);
+create index chat_leads_due_idx on public.chat_leads (environment, notification_status, next_attempt_at);
 create index chat_leads_notification_id_idx on public.chat_leads (notification_id);
 create index chat_leads_created_at_idx on public.chat_leads (created_at);
 
@@ -70,7 +77,8 @@ create or replace function public.chat_lead_record(
   p_page_url text,
   p_session_id text,
   p_transcript jsonb,
-  p_ip_hash text
+  p_ip_hash text,
+  p_environment text
 )
 returns table (id uuid, notify boolean)
 language plpgsql
@@ -98,10 +106,10 @@ begin
     exit when found;
     begin
       insert into public.chat_leads (
-        lead_key, wp_post_id, first_mode, name, email, phone, business_name, message,
+        lead_key, wp_post_id, first_mode, environment, name, email, phone, business_name, message,
         page_url, session_id, transcript, ip_hash
       ) values (
-        p_lead_key, p_wp_post_id, p_mode, v_name, v_email, v_phone, v_business, v_message,
+        p_lead_key, p_wp_post_id, p_mode, p_environment, v_name, v_email, v_phone, v_business, v_message,
         v_page, v_session, v_transcript, p_ip_hash
       )
       returning * into r;
@@ -159,7 +167,8 @@ $$;
 create or replace function public.chat_lead_claim(
   p_id uuid default null,
   p_limit integer default 25,
-  p_max_attempts integer default 6
+  p_max_attempts integer default 6,
+  p_environment text default null
 )
 returns setof public.chat_leads
 language sql
@@ -173,6 +182,7 @@ as $$
   where c.id in (
     select d.id from public.chat_leads d
     where (p_id is null or d.id = p_id)
+      and d.environment = p_environment
       and d.notified_version < d.details_version
       and (
         (d.notification_status in ('pending', 'failed')
@@ -238,7 +248,7 @@ end;
 $$;
 
 -- Failed rows that reached the attempt limit and have not been alerted yet; marks them alerted.
-create or replace function public.chat_lead_take_alerts(p_max_attempts integer default 6)
+create or replace function public.chat_lead_take_alerts(p_max_attempts integer default 6, p_environment text default null)
 returns setof public.chat_leads
 language sql
 set search_path = public
@@ -246,7 +256,8 @@ as $$
   update public.chat_leads c set alerted_at = now(), updated_at = now()
   where c.id in (
     select d.id from public.chat_leads d
-    where d.notification_status = 'failed'
+    where d.environment = p_environment
+      and d.notification_status = 'failed'
       and d.notification_attempts >= p_max_attempts
       and d.alerted_at is null
     limit 25
@@ -276,7 +287,7 @@ $$;
 -- "delivered" event p_after after sending (the webhook is down or the message is stuck). Marks
 -- them so each email is reported once. Rows recovered with a fallback email have no events to
 -- wait for (the webhook may not have known their id), so only bounces count for them.
-create or replace function public.chat_lead_take_delivery_alerts(p_after interval default interval '2 hours')
+create or replace function public.chat_lead_take_delivery_alerts(p_after interval default interval '2 hours', p_environment text default null)
 returns setof public.chat_leads
 language sql
 set search_path = public
@@ -284,7 +295,8 @@ as $$
   update public.chat_leads c set delivery_alerted_at = now(), updated_at = now()
   where c.id in (
     select d.id from public.chat_leads d
-    where d.notification_id is not null
+    where d.environment = p_environment
+      and d.notification_id is not null
       and d.delivery_alerted_at is null
       and (
         d.delivery_status in ('bounced', 'complained')
@@ -318,7 +330,8 @@ create or replace function public.chat_lead_reconcile(
   p_page_url text,
   p_session_id text,
   p_transcript jsonb,
-  p_notified_email_id text
+  p_notified_email_id text,
+  p_environment text
 )
 returns table (id uuid, action text)
 language plpgsql
@@ -335,7 +348,7 @@ begin
     limit 1
     for update;
   if found then
-    if v_notified is not null and r.notified_version = 0 and r.notification_status <> 'sending' then
+    if v_notified is not null and r.environment = p_environment and r.notified_version = 0 and r.notification_status <> 'sending' then
       update public.chat_leads c set
         notified_version = c.details_version, notification_status = 'sent', notification_id = v_notified,
         notified_at = now(), changed_fields = '{}', notification_attempts = 0, last_error = null,
@@ -350,11 +363,11 @@ begin
 
   begin
     insert into public.chat_leads (
-      lead_key, wp_post_id, first_mode, recorded_by, created_at, name, email, phone, business_name,
+      lead_key, wp_post_id, first_mode, environment, recorded_by, created_at, name, email, phone, business_name,
       message, page_url, session_id, transcript,
       notified_version, notification_status, notification_id, notified_at
     ) values (
-      p_lead_key, p_wp_post_id, p_mode, 'reconciled', coalesce(p_created_at, now()),
+      p_lead_key, p_wp_post_id, p_mode, p_environment, 'reconciled', coalesce(p_created_at, now()),
       nullif(btrim(p_name), ''), nullif(btrim(p_email), ''), nullif(btrim(p_phone), ''),
       nullif(btrim(p_business_name), ''), nullif(btrim(p_message), ''), nullif(btrim(p_page_url), ''),
       nullif(btrim(p_session_id), ''),
@@ -401,22 +414,22 @@ as $$
   delete from public.chat_leads where created_at < now() - interval '24 months';
 $$;
 
-revoke all on function public.chat_lead_record(text, integer, text, text, text, text, text, text, text, text, jsonb, text) from public, anon, authenticated;
-revoke all on function public.chat_lead_claim(uuid, integer, integer) from public, anon, authenticated;
+revoke all on function public.chat_lead_record(text, integer, text, text, text, text, text, text, text, text, jsonb, text, text) from public, anon, authenticated;
+revoke all on function public.chat_lead_claim(uuid, integer, integer, text) from public, anon, authenticated;
 revoke all on function public.chat_lead_finish(uuid, integer, boolean, text, text) from public, anon, authenticated;
-revoke all on function public.chat_lead_take_alerts(integer) from public, anon, authenticated;
+revoke all on function public.chat_lead_take_alerts(integer, text) from public, anon, authenticated;
 revoke all on function public.chat_lead_alert_failed(uuid, text) from public, anon, authenticated;
-revoke all on function public.chat_lead_take_delivery_alerts(interval) from public, anon, authenticated;
-revoke all on function public.chat_lead_reconcile(text, integer, text, timestamptz, text, text, text, text, text, text, text, jsonb, text) from public, anon, authenticated;
+revoke all on function public.chat_lead_take_delivery_alerts(interval, text) from public, anon, authenticated;
+revoke all on function public.chat_lead_reconcile(text, integer, text, timestamptz, text, text, text, text, text, text, text, jsonb, text, text) from public, anon, authenticated;
 revoke all on function public.chat_lead_delivery(text, text) from public, anon, authenticated;
 revoke all on function public.purge_chat_leads() from public, anon, authenticated;
-grant execute on function public.chat_lead_record(text, integer, text, text, text, text, text, text, text, text, jsonb, text) to service_role;
-grant execute on function public.chat_lead_claim(uuid, integer, integer) to service_role;
+grant execute on function public.chat_lead_record(text, integer, text, text, text, text, text, text, text, text, jsonb, text, text) to service_role;
+grant execute on function public.chat_lead_claim(uuid, integer, integer, text) to service_role;
 grant execute on function public.chat_lead_finish(uuid, integer, boolean, text, text) to service_role;
-grant execute on function public.chat_lead_take_alerts(integer) to service_role;
+grant execute on function public.chat_lead_take_alerts(integer, text) to service_role;
 grant execute on function public.chat_lead_alert_failed(uuid, text) to service_role;
-grant execute on function public.chat_lead_take_delivery_alerts(interval) to service_role;
-grant execute on function public.chat_lead_reconcile(text, integer, text, timestamptz, text, text, text, text, text, text, text, jsonb, text) to service_role;
+grant execute on function public.chat_lead_take_delivery_alerts(interval, text) to service_role;
+grant execute on function public.chat_lead_reconcile(text, integer, text, timestamptz, text, text, text, text, text, text, text, jsonb, text, text) to service_role;
 grant execute on function public.chat_lead_delivery(text, text) to service_role;
 
 select cron.schedule('purge-chat-leads', '27 3 * * *', 'select public.purge_chat_leads()');

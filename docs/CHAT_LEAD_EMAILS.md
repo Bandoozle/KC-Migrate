@@ -42,7 +42,8 @@ After the Next.js cutover the chat still saves leads in the AI Chat Assistant pl
    - **Supabase unreachable:** the website retries the write twice. If it still fails, it emails the lead directly and stores the Resend id on the WordPress lead.
    - **Recovery:** every 10 minutes the retry job reads the plugin's list of handed-over leads from the last 7 days. It records any lead the website missed: a request that died, or a database outage. If the lead has no Resend id on it, the job emails it. If it does, the job records it as already emailed and sends nothing.
 5. **Delivery is confirmed, not assumed.** Resend reports outcomes to `/api/resend/webhook/`. A bounce or a spam complaint alerts `FORMS_ALERT_TO` at once. So does an email with no "delivered" event two hours after sending, which also catches a broken webhook.
-6. **Live mode refuses to start half-configured.** It needs Resend, Supabase, `CRON_SECRET`, `RESEND_WEBHOOK_SECRET` and a handoff secret of at least 32 characters. If any is missing, live mode acts as off: WordPress keeps emailing, and the logs say what is missing.
+6. **Production and Preview never act on each other's leads.** Both use the same Supabase database. Every `chat_leads` row records the environment that created it (`VERCEL_ENV`), and each environment sends, retries, alerts and recovers only its own rows. WordPress also stores the environment on each handed-over lead, so production's recovery never picks up, or emails, a Preview test lead. A Preview call to `/api/forms/retry/` skips contact and newsletter retries, which run in production only.
+7. **Live mode refuses to start half-configured.** It needs Resend, Supabase, `CRON_SECRET`, `RESEND_WEBHOOK_SECRET`, a handoff secret of at least 32 characters and `VERCEL_ENV` set to production or preview. If any is missing, live mode acts as off: WordPress keeps emailing, and the logs say what is missing.
 
 ## Environment variables (Vercel → Settings → Environment Variables)
 
@@ -79,11 +80,11 @@ Do each step only after the one before it has been checked. Steps 1 to 4 change 
    ```sql
    select count(*) from public.chat_leads;                                   -- 0
    select proname from pg_proc where proname like 'chat_lead%' order by 1;   -- 8 functions
-   select jobname, schedule, active from cron.job order by jobname;          -- includes purge-chat-leads and retry-form-email
+   select jobname, schedule, active from cron.job order by jobname;          -- includes purge-chat-leads
    select has_table_privilege('anon', 'public.chat_leads', 'select');        -- false
    ```
 
-3. If `retry-form-email` is missing, run `supabase/schedule-form-email-retry.sql` (with the real `CRON_SECRET`). Retries, alerts and lead recovery all depend on that job.
+3. **The `retry-form-email` job.** It was never scheduled in production (found 8 Dec 2026: `cron.job` had only `purge-form-data`), so contact form retries have not been running. Chat lead retries, alerts and recovery in production depend on it. Scheduling it also starts contact form retries: before scheduling it, review the contact and newsletter rows from the last 7 days whose notification is `pending` or `failed`, because the first run would send those to `info@`. Then run `supabase/schedule-form-email-retry.sql` with production's real `CRON_SECRET`, and check that its first runs return HTTP 200 in `cron.job_run_details`. This must be done, with approval, before going live. The controlled test does not need it: it calls the Preview's retry endpoint by hand.
 
 ### Step 2. Install the WordPress handoff plugin on staging.kosick.com
 
@@ -228,10 +229,10 @@ The website can only email leads from the moment it goes live. To find genuine l
 
 | Suite | Covers | Result |
 | --- | --- | --- |
-| `npm run test:chat-leads` | The real migration in PGlite with mocked Resend and WordPress. Covers:<ul><li>readiness, and the three handoff answers</li><li>conversation, form and updated leads</li><li>retries and alerts, lease takeover, delivery events and alerts</li><li>Supabase outage fallback and recovery</li><li>name extraction, recipients and escaping</li></ul> | 44/44 |
-| `node scripts/launch-qa/chat-leads-mock.mjs` | The built app end to end, with mocked plugins, PostgREST and Resend. Runs in off, live-not-ready, live and test mode. Covers plugin missing, a lead WordPress already emailed, recovery, and Supabase being down. | 41/41 |
+| `npm run test:chat-leads` | The real migration in PGlite with mocked Resend and WordPress. Covers:<ul><li>readiness, and the three handoff answers</li><li>conversation, form and updated leads</li><li>retries and alerts, lease takeover, delivery events and alerts</li><li>Supabase outage fallback and recovery</li><li>name extraction, recipients and escaping</li></ul> | 49/49 |
+| `node scripts/launch-qa/chat-leads-mock.mjs` | The built app end to end, with mocked plugins, PostgREST and Resend. Runs in off, live-not-ready, live and test mode. Covers plugin missing, a lead WordPress already emailed, recovery, Supabase being down, and a Preview on the shared database leaving production's leads and contact forms alone. | 47/47 |
 | `npm run test:chat-leads-concurrency` | Real concurrency on a local PostgreSQL 17 server (embedded-postgres, 40 connections; its dependencies are pinned in `scripts/launch-qa/concurrency/`, outside the site's install). The script can also run against an isolated Supabase project through PostgREST (see its header). | 16/16 on PostgreSQL 17.12; the Supabase target has not been run yet |
-| `php scripts/launch-qa/kc-lead-handoff.test.php` | The WordPress handoff plugin against stand-ins for the WordPress hooks. Covers:<ul><li>no secret or a wrong secret</li><li>other routes</li><li>the "accepted" and "wordpress" answers</li><li>other mail not suppressed, flag not leaking into the next request</li><li>recovery routes and settings</li></ul> | 36/36 (PHP 8.3) |
+| `php scripts/launch-qa/kc-lead-handoff.test.php` | The WordPress handoff plugin against stand-ins for the WordPress hooks. Covers:<ul><li>no secret or a wrong secret</li><li>other routes</li><li>the "accepted" and "wordpress" answers</li><li>other mail not suppressed, flag not leaking into the next request</li><li>recovery routes and settings</li><li>Preview and production leads kept apart</li></ul> | 43/43 (PHP 8.3) |
 | `node scripts/launch-qa/forms-mock.mjs`, `npm run test:tracking` | Contact forms and tracking, unchanged | 58/58, 66/66 |
 
 The handoff plugin has not run inside a real WordPress yet. Step 4 is its first real run, on the staging site, with only your inbox receiving the website's email.

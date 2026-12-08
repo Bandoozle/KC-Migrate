@@ -26,8 +26,11 @@
  * behaviour at once: WordPress emails every lead, and the website, no longer seeing "accepted",
  * emails none.
  *
- * Lead recovery: GET /wp-json/kc-lead-handoff/v1/leads lists handed-over leads (secret required),
- * so the website's retry job can record and email any lead it missed. POST
+ * Lead recovery: GET /wp-json/kc-lead-handoff/v1/leads?env=production lists handed-over leads
+ * (secret required), so the website's retry job can record and email any lead it missed. Each lead
+ * remembers which website environment took it over (X-Kosick-Lead-Handoff-Env: production or
+ * preview), and the list returns only that environment's leads: production never recovers, and so
+ * never emails, a lead a Preview test created. POST
  * /wp-json/kc-lead-handoff/v1/notified records that the website emailed a lead it could not store,
  * so recovery does not email it twice.
  */
@@ -45,6 +48,8 @@ final class KC_Lead_Handoff {
 	const NS             = 'kc-lead-handoff/v1';
 	const META_HANDOFF   = '_kc_handoff';
 	const META_EMAIL     = '_kc_website_email';
+	const META_ENV       = '_kc_handoff_env';
+	const ENV_HEADER     = 'X-Kosick-Lead-Handoff-Env';
 	const LEAD_POST_TYPE = 'aca_lead';
 	const MIN_SECRET     = 32;
 
@@ -56,6 +61,9 @@ final class KC_Lead_Handoff {
 
 	/** Lead emails stood down in this request. */
 	private static $suppressed = 0;
+
+	/** The website environment handing over this request's leads: production or preview. */
+	private static $env = 'production';
 
 	public static function init() {
 		add_filter( 'rest_request_before_callbacks', array( __CLASS__, 'before_callbacks' ), 10, 3 );
@@ -103,10 +111,12 @@ final class KC_Lead_Handoff {
 	public static function before_callbacks( $response, $handler, $request ) {
 		self::$active     = false;
 		self::$suppressed = 0;
+		self::$env        = 'production';
 		if ( $request instanceof WP_REST_Request
 			&& in_array( untrailingslashit( $request->get_route() ), self::ROUTES, true )
 			&& self::request_has_secret( $request ) ) {
 			self::$active = true;
+			self::$env    = self::clean_env( $request->get_header( self::ENV_HEADER ) );
 		}
 		return $response;
 	}
@@ -134,6 +144,7 @@ final class KC_Lead_Handoff {
 			return;
 		}
 		update_post_meta( $post_id, self::META_HANDOFF, gmdate( 'c' ) );
+		update_post_meta( $post_id, self::META_ENV, self::$env );
 		update_option( self::OPTION_LAST, gmdate( 'c' ), false );
 	}
 
@@ -164,6 +175,17 @@ final class KC_Lead_Handoff {
 		$result->header( self::HEADER, $verdict );
 		self::$active = false;
 		return $result;
+	}
+
+	/** "preview" only when said so exactly; anything else is production. */
+	public static function clean_env( $value ) {
+		return ( is_string( $value ) && 'preview' === strtolower( trim( $value ) ) ) ? 'preview' : 'production';
+	}
+
+	/** The environment that took a lead over. Leads handed over before environments existed count as production. */
+	public static function lead_env( $post_id ) {
+		$env = (string) get_post_meta( $post_id, self::META_ENV, true );
+		return '' === $env ? 'production' : self::clean_env( $env );
 	}
 
 	/** The lead post a chat or lead answer refers to, or 0. */
@@ -221,6 +243,7 @@ final class KC_Lead_Handoff {
 				'args'                => array(
 					'older_than' => array( 'type' => 'integer', 'default' => 180, 'minimum' => 0, 'maximum' => 86400 ),
 					'days'       => array( 'type' => 'integer', 'default' => 7, 'minimum' => 1, 'maximum' => 30 ),
+					'env'        => array( 'type' => 'string', 'default' => 'production', 'enum' => array( 'production', 'preview' ) ),
 				),
 			)
 		);
@@ -242,6 +265,7 @@ final class KC_Lead_Handoff {
 	/** Handed-over leads created between `days` days and `older_than` seconds ago, newest first. */
 	public static function list_leads( $request ) {
 		$older_than = (int) $request->get_param( 'older_than' );
+		$env        = self::clean_env( $request->get_param( 'env' ) );
 		$days       = (int) $request->get_param( 'days' );
 		$posts      = get_posts(
 			array(
@@ -270,7 +294,9 @@ final class KC_Lead_Handoff {
 
 		$leads = array();
 		foreach ( $posts as $post ) {
-			$leads[] = self::lead_for_website( $post );
+			if ( self::lead_env( $post->ID ) === $env ) {
+				$leads[] = self::lead_for_website( $post );
+			}
 		}
 		return new WP_REST_Response( array( 'leads' => $leads ), 200 );
 	}
@@ -289,6 +315,7 @@ final class KC_Lead_Handoff {
 		return array(
 			'lead_id'          => $public_id,
 			'wp_post_id'       => $post_id,
+			'env'              => self::lead_env( $post_id ),
 			'mode'             => 'form' === get_post_meta( $post_id, '_aca_source', true ) ? 'form' : 'conversation',
 			'created_gmt'      => mysql2date( 'c', $post->post_date_gmt, false ),
 			'name'             => $name,
