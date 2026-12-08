@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       Kosick Chat Lead Handoff
  * Description:       Lets the kosick.com website email AI Chat Assistant leads itself (Supabase + Resend) instead of this site, without either sending twice. Kosick only: install it on staging.kosick.com, never on a client site.
- * Version:           1.0.0
+ * Version:           1.0.1
  * Requires at least: 5.7
  * Requires PHP:      7.4
  * Author:            Kosick Communications
@@ -41,7 +41,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 final class KC_Lead_Handoff {
 
-	const VERSION        = '1.0.0';
+	const VERSION        = '1.0.1';
 	const OPTION_SECRET  = 'kc_lead_handoff_secret';
 	const OPTION_LAST    = 'kc_lead_handoff_last_lead';
 	const HEADER         = 'X-Kosick-Lead-Handoff';
@@ -317,7 +317,8 @@ final class KC_Lead_Handoff {
 			'wp_post_id'       => $post_id,
 			'env'              => self::lead_env( $post_id ),
 			'mode'             => 'form' === get_post_meta( $post_id, '_aca_source', true ) ? 'form' : 'conversation',
-			'created_gmt'      => mysql2date( 'c', $post->post_date_gmt, false ),
+			// post_date_gmt is UTC; mysql2date() would read it in the site's timezone
+			'created_gmt'      => gmdate( 'c', strtotime( $post->post_date_gmt . ' UTC' ) ),
 			'name'             => $name,
 			'email'            => (string) get_post_meta( $post_id, '_aca_email', true ),
 			'phone'            => (string) get_post_meta( $post_id, '_aca_phone', true ),

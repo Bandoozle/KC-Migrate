@@ -77,7 +77,8 @@ function get_posts( $q ) {
 	}
 	return $out;
 }
-function mysql2date( $f, $d ) { return gmdate( 'c', strtotime( $d . ' UTC' ) ); }
+// Like WordPress: reads the date in the site's timezone (Vancouver), which is wrong for *_gmt columns
+function mysql2date( $f, $d ) { return ( new DateTime( $d, new DateTimeZone( 'America/Vancouver' ) ) )->format( $f ); }
 function untrailingslashit( $s ) { return rtrim( $s, '/\\' ); }
 function register_rest_route( $ns, $route, $args ) { $GLOBALS['routes'][ "/$ns$route" ] = $args; }
 
@@ -215,6 +216,8 @@ $sarah = $list->data['leads'][ array_search( $handed, $ids, true ) ];
 check( 'listed lead carries details', 'Sarah' === $sarah['name'] && 'sarah@example.com' === $sarah['email'] && 'conversation' === $sarah['mode'] && public_id( $handed ) === $sarah['lead_id'] );
 check( 'listed lead carries the transcript', array( array( 'role' => 'user', 'content' => "Hi, I'm Sarah" ), array( 'role' => 'assistant', 'content' => 'Thanks!' ) ) === $sarah['transcript'] );
 check( 'form lead listed as form', 'form' === $list->data['leads'][ array_search( $form, $ids, true ) ]['mode'] );
+$listed = $list->data['leads'][ array_search( $form, $ids, true ) ];
+check( 'created_gmt is the UTC post date, not shifted by the site timezone', strtotime( $listed['created_gmt'] ) === strtotime( $GLOBALS['posts'][ $form ]->post_date_gmt . ' UTC' ) );
 $GLOBALS['posts'][ $form ]->post_date_gmt = gmdate( 'Y-m-d H:i:s', time() - 30 );
 $list = KC_Lead_Handoff::list_leads( new WP_REST_Request( '/kc-lead-handoff/v1/leads', $good, array( 'older_than' => 180, 'days' => 7 ) ) );
 check( 'leads younger than older_than are left to the live request', ! in_array( $form, array_column( $list->data['leads'], 'wp_post_id' ), true ) );
