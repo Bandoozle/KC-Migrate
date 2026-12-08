@@ -58,7 +58,8 @@ order by created_at desc;
 -- Both scheduled jobs exist and are active: retry-form-email (every 10 min) and purge-form-data (daily)
 select jobid, jobname, schedule, active from cron.job;
 
--- Recent retry runs: before cutover they call www.kosick.com (still WordPress), so 404s are expected until launch
+-- Recent runs. SELECT 1 means the request was queued; the HTTP result is in net._http_response
+-- (section 5 of supabase/schedule-form-email-retry.sql matches each run to its response)
 select j.jobname, d.status, d.return_message, d.start_time
 from cron.job_run_details d join cron.job j using (jobid)
 order by d.start_time desc limit 10;
@@ -72,7 +73,7 @@ delete from public.newsletter_signups where email = 'marco+launchqa@kosick.com';
 -- Also delete the 2 Nov audit rows once identified by the select above
 ```
 
-If `cron.job` has no `retry-form-email` row, run `supabase/schedule-form-email-retry.sql` with the real `CRON_SECRET`.
+If `cron.job` has no `retry-form-email` row, follow `supabase/schedule-form-email-retry.sql` section by section. The job reads `CRON_SECRET` from Supabase Vault (`kosick_cron_secret`), so the secret never appears in the SQL or in `cron.job`.
 
 ### 3.2 Confirm the team notification emails (needs the info@kosick.com inbox)
 
@@ -146,7 +147,7 @@ In a browser on https://www.kosick.com:
 - [ ] Newsletter: one labelled test signup.
 - [ ] Chat: ask a question and get a reply. The call button dials 604-925-5800.
 - [ ] GA4 → Reports → Realtime shows your visit, and GTM Tag Assistant shows GA4 and Google Ads tags firing.
-- [ ] Supabase `cron.job_run_details`: the next `retry-form-email` run returns HTTP 200 (it now reaches the new site).
+- [ ] Supabase: the next `retry-form-email` run returns HTTP 200 (section 5 of `supabase/schedule-form-email-retry.sql`).
 - [ ] Google Search Console: submit `https://www.kosick.com/sitemap_index.xml` and inspect the home page.
 - [ ] Delete the test submissions (§3.1 queries).
 
