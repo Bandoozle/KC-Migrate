@@ -200,11 +200,11 @@ SQL for level D:
 
 ```sql
 select cron.unschedule('purge-chat-leads');
-drop function if exists public.chat_lead_record(text, integer, text, text, text, text, text, text, text, text, jsonb, text),
-  public.chat_lead_claim(uuid, integer, integer), public.chat_lead_finish(uuid, integer, boolean, text, text),
-  public.chat_lead_take_alerts(integer), public.chat_lead_alert_failed(uuid, text),
-  public.chat_lead_take_delivery_alerts(interval), public.chat_lead_delivery(text, text),
-  public.chat_lead_reconcile(text, integer, text, timestamptz, text, text, text, text, text, text, text, jsonb, text),
+drop function if exists public.chat_lead_record(text, integer, text, text, text, text, text, text, text, text, jsonb, text, text),
+  public.chat_lead_claim(uuid, integer, integer, text), public.chat_lead_finish(uuid, integer, boolean, text, text),
+  public.chat_lead_take_alerts(integer, text), public.chat_lead_alert_failed(uuid, text),
+  public.chat_lead_take_delivery_alerts(interval, text), public.chat_lead_delivery(text, text),
+  public.chat_lead_reconcile(text, integer, text, timestamptz, text, text, text, text, text, text, text, jsonb, text, text),
   public.purge_chat_leads();
 drop table if exists public.chat_leads;
 ```
