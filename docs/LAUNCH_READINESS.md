@@ -627,7 +627,7 @@ Checks:
 - **Duplicates:** the per-render idempotency key is unique.
 - **Indexes:** on IP hash, normalized email, retry status and date.
 - **Retention:** a scheduled pg_cron job runs `purge_form_data()` daily (IP hashes after 90 days, contact rows after 24 months).
-- **Retries:** `supabase/schedule-form-email-retry.sql` schedules the retry call through pg_net. Run it after deployment.
+- **Retries:** `supabase/schedule-form-email-retry.sql` schedules the retry call through pg_net, with `CRON_SECRET` read from Supabase Vault. Run it after deployment.
 - **Not yet applied:** no Supabase project exists for this site yet.
 
 **Browser:** `useFormGuard` in `src/components/forms/` adds the submission ID, fill time and source page to both forms, and renders a managed Turnstile widget only when `NEXT_PUBLIC_TURNSTILE_SITE_KEY` is set. A retry after an error reuses the same ID; a new signup gets a new one. The forms look the same, and analytics are unchanged (`kosick_contact_lead`, `kosick_newsletter_signup`, no `generate_lead` for the newsletter).

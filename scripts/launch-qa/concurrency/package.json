@@ -1,0 +1,10 @@
+{
+  "name": "kosick-chat-leads-concurrency-test",
+  "private": true,
+  "description": "Test-only dependencies for chat-leads-concurrency.mjs, kept out of the site's install (and Vercel's builds): a real PostgreSQL server (about 100 MB) and its client.",
+  "type": "module",
+  "devDependencies": {
+    "embedded-postgres": "17.12.0-beta.19",
+    "pg": "8.23.1"
+  }
+}

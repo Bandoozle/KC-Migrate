@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
-import { cronSecret } from "@/lib/forms/config";
+import { cronSecret, deploymentEnvironment } from "@/lib/forms/config";
+import { retryChatLeadNotifications } from "@/lib/chat-leads/notify";
 import { retryPendingDeliveries } from "@/lib/forms/submit";
 
 export const runtime = "nodejs";
@@ -13,8 +14,8 @@ function authorized(request: Request, secret: string): boolean {
 }
 
 /**
- * Re-sends failed form notifications and re-relays submissions WordPress did not
- * accept. Called every 10 minutes by Supabase pg_cron (supabase/schedule-form-email-retry.sql)
+ * Re-sends failed form notifications, re-relays submissions WordPress did not
+ * accept, and sends AI chat lead emails still owed. Called every 10 minutes by Supabase pg_cron (supabase/schedule-form-email-retry.sql)
  * or a Vercel cron job, with `Authorization: Bearer <CRON_SECRET>`.
  */
 export async function GET(request: Request) {
@@ -23,5 +24,16 @@ export async function GET(request: Request) {
   if (!authorized(request, secret)) {
     return NextResponse.json({ ok: false, error: "Unauthorized." }, { status: 401 });
   }
-  return NextResponse.json({ ok: true, ...(await retryPendingDeliveries()) });
+  // Preview deployments share production's Supabase database: a Preview must never re-send or
+  // re-relay production's contact and newsletter submissions. pg_cron calls production only.
+  const forms =
+    deploymentEnvironment() === "preview"
+      ? { skipped: "Contact and newsletter retries run in production only." }
+      : await retryPendingDeliveries();
+  // AI chat lead emails (src/lib/chat-leads/); a no-op while CHAT_LEADS_EMAIL is off
+  const chatLeads = await retryChatLeadNotifications().catch((error) => {
+    console.error(`[chat-leads] retry failed: ${error instanceof Error ? error.message : "unknown"}`);
+    return null;
+  });
+  return NextResponse.json({ ok: true, ...forms, chatLeads });
 }

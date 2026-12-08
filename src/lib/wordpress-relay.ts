@@ -1,4 +1,5 @@
 import { getWordPressUrl } from "@/lib/wordpress";
+import { HANDOFF_HEADER } from "@/lib/chat-leads/handoff-header";
 
 /**
  * POSTs JSON to a WordPress REST route (the AI Chat Assistant plugin on staging)
@@ -8,7 +9,7 @@ import { getWordPressUrl } from "@/lib/wordpress";
  */
 
 export type RelayResult =
-  | { ok: true; status: number; data: Record<string, unknown> }
+  | { ok: true; status: number; data: Record<string, unknown>; handoff: string | null }
   | { ok: false; status: number; error: string };
 
 type RelayOptions = {
@@ -25,13 +26,15 @@ type RelayOptions = {
   exposeServerErrors?: boolean;
   /** Log label, e.g. "chat". Request bodies are never logged. */
   label: string;
+  /** Extra request headers (the chat lead email handoff). */
+  headers?: Record<string, string>;
 };
 
 /** Statuses passed through unchanged: the visitor can act on them. Anything else becomes 502/504. */
 const PASS_THROUGH = new Set([400, 422, 429, 503]);
 
 export async function relayToWordPress(options: RelayOptions): Promise<RelayResult> {
-  const { route, body, timeoutMs, fallbackError, exposeServerErrors = false, label } = options;
+  const { route, body, timeoutMs, fallbackError, exposeServerErrors = false, label, headers = {} } = options;
   const endpoint = `${getWordPressUrl()}/wp-json/${route}`;
   const started = Date.now();
 
@@ -39,7 +42,7 @@ export async function relayToWordPress(options: RelayOptions): Promise<RelayResu
   try {
     response = await fetch(endpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: { ...headers, "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify(body),
       cache: "no-store",
       signal: AbortSignal.timeout(timeoutMs),
@@ -64,7 +67,9 @@ export async function relayToWordPress(options: RelayOptions): Promise<RelayResu
   if (!isJson) await response.body?.cancel().catch(() => {});
 
   if (response.ok && data && typeof data === "object" && !Array.isArray(data)) {
-    return { ok: true, status: response.status, data };
+    // The chat lead email handoff's answer: "accepted", "wordpress" or absent (src/lib/chat-leads/notify.ts)
+    const handoff = response.headers.get(HANDOFF_HEADER)?.trim().toLowerCase() || null;
+    return { ok: true, status: response.status, data, handoff };
   }
 
   const elapsed = Date.now() - started;

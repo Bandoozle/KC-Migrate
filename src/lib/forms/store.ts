@@ -131,6 +131,34 @@ export async function updateRow(
   }
 }
 
+/**
+ * Calls a Postgres function through PostgREST (`POST /rest/v1/rpc/<name>`). Returns its JSON
+ * result, or null when the database could not be reached or the call failed.
+ */
+export async function callRpc<T>(name: string, args: Record<string, unknown>): Promise<T | null> {
+  const config = supabaseConfig();
+  if (!config) return null;
+  try {
+    const response = await fetch(`${config.url}/rest/v1/rpc/${name}`, {
+      method: "POST",
+      headers: headers(config.key),
+      body: JSON.stringify(args),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      cache: "no-store",
+    });
+    if (!response.ok) {
+      // PostgREST's code and message only: `details` can echo the arguments
+      const error = (await response.json().catch(() => null)) as { code?: string; message?: string } | null;
+      console.error(`[supabase] rpc ${name} failed: HTTP ${response.status} ${error?.code ?? ""} ${error?.message ?? ""}`);
+      return null;
+    }
+    return (await response.json()) as T;
+  } catch (error) {
+    console.error(`[supabase] rpc ${name} failed: ${error instanceof Error ? error.name + " " + error.message : "unknown"}`);
+    return null;
+  }
+}
+
 export function sinceIso(ms: number): string {
   return new Date(Date.now() - ms).toISOString();
 }
