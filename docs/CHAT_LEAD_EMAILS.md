@@ -2,6 +2,31 @@
 
 Runbook for moving Kosick's AI chat lead notifications from the staging WordPress plugin to the website's own Supabase and Resend pipeline: what changes, how to deploy it, how to test it with your own inbox first, and how to roll it back.
 
+## Status: live in production since 8 Dec 2026
+
+| Item | State |
+| --- | --- |
+| Code | PR #13, merged as `a5a834d`, production deployment `kc-migrate-kxg0mb6ck` (8 Dec 2026, 23:14 UTC) |
+| Production settings | `CHAT_LEADS_EMAIL=live`, `CHAT_LEADS_NOTIFY_TO=info@kosick.com`, `CHAT_LEADS_NOTIFY_BCC=none`, `CHAT_LEADS_ALERT_TO=marco@kosick.com`, `RESEND_WEBHOOK_SECRET` (Resend webhook to `https://www.kosick.com/api/resend/webhook/`, 4 delivery events), `CHAT_LEADS_WP_HANDOFF_SECRET` |
+| WordPress | Kosick Chat Lead Handoff 1.0.1, active on staging.kosick.com, with its secret set |
+| Supabase | `chat_leads` migration applied. `pg_net` enabled. `retry-form-email` scheduled every 10 minutes, reading `CRON_SECRET` from Vault (`kosick_cron_secret`) |
+| Controlled test (Preview, tester's inbox only) | Passed: conversation lead, form update, form-only lead, repeat and simultaneous submissions (one email each), no-lead chat, webhook delivery, and recovery after the website failed midway (exactly one recovered email) |
+| Production test | One labelled test lead was emailed to info@kosick.com only and confirmed received by Bretton; Supabase shows it `delivered` |
+
+### First 48 hours
+
+Run this in Supabase. Nothing older than 15 minutes should appear:
+
+```sql
+select lead_key, name, notification_status, notification_attempts, delivery_status, last_error, created_at
+from public.chat_leads
+where environment = 'production'
+  and (notification_status <> 'sent' or (delivery_status is distinct from 'delivered' and notified_at < now() - interval '2 hours'))
+order by created_at desc;
+```
+
+Alerts (an email that keeps failing, bounces, or is not delivered within 2 hours) go to `CHAT_LEADS_ALERT_TO`. In Vercel → Logs, `[chat-leads]` lines are errors worth reading. Rollback is described below; level A (deactivate the WordPress plugin) takes effect immediately.
+
 ## Why
 
 After the Next.js cutover the chat still saves leads in the AI Chat Assistant plugin on `staging.kosick.com`. That plugin emails `info@kosick.com` itself, through staging's `wp_mail`. Bretton has received no chat lead emails since the migration. Contact form emails sent through Resend to the same address do arrive (confirmed in the Resend dashboard). So the website now sends chat lead emails through Resend as well. WordPress keeps storing every lead.
