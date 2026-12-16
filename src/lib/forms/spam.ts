@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { ipHashSecret, turnstileConfig } from "@/lib/forms/config";
+import { ipHashSecret } from "@/lib/forms/config";
 
 /** Scripts submit almost instantly. Kept low so a fast visitor using browser autofill is not rejected. */
 export const MIN_FILL_MS = 1_500;
@@ -21,27 +21,4 @@ export function hashIp(ip: string): string | null {
 export function filledTooFast(value: FormDataEntryValue | null): boolean {
   const elapsed = Number(typeof value === "string" ? value : "");
   return !Number.isFinite(elapsed) || elapsed < MIN_FILL_MS;
-}
-
-/**
- * Cloudflare Turnstile check. Skipped while TURNSTILE_SECRET_KEY is unset;
- * once it is set, every submission needs a valid token.
- */
-export async function turnstilePassed(token: FormDataEntryValue | null, ip: string): Promise<boolean> {
-  const config = turnstileConfig();
-  if (!config) return true;
-  if (typeof token !== "string" || !token) return false;
-  try {
-    const body = new URLSearchParams({ secret: config.secret, response: token });
-    if (ip) body.set("remoteip", ip);
-    const response = await fetch(config.verifyUrl, {
-      method: "POST",
-      body,
-      signal: AbortSignal.timeout(8_000),
-    });
-    const result = (await response.json().catch(() => null)) as { success?: boolean } | null;
-    return result?.success === true;
-  } catch {
-    return false;
-  }
 }

@@ -1,7 +1,7 @@
 "use client";
 
 import { type FormEvent, useState } from "react";
-import { useFormGuard } from "@/components/forms/useFormGuard";
+import { SECURITY_CHECK_MESSAGE, useFormGuard } from "@/components/forms/useFormGuard";
 import { FORM_NAMES, trackFormSuccess } from "@/lib/analytics/track";
 import { SITE_FOOTER_NEWSLETTER } from "./site-footer-data";
 import styles from "./SiteFooter.module.css";
@@ -10,6 +10,7 @@ export function SiteFooterNewsletter() {
   const [status, setStatus] = useState<"idle" | "submitting" | "success" | "error">(
     "idle",
   );
+  const [errorMessage, setErrorMessage] = useState("");
   const { placeholder, submitLabel } = SITE_FOOTER_NEWSLETTER;
   const guard = useFormGuard("newsletter");
 
@@ -21,23 +22,32 @@ export function SiteFooterNewsletter() {
 
     const data = new FormData(formEl);
     data.set("formKey", "newsletter");
-    guard.stamp(data);
+    let message = "Something went wrong. Please try again.";
 
     try {
+      if (!(await guard.stamp(data))) {
+        setErrorMessage(SECURITY_CHECK_MESSAGE);
+        setStatus("error");
+        return;
+      }
       const response = await fetch("/api/contact-form/", {
         method: "POST",
         body: data,
       });
       const result = (await response.json().catch(() => null)) as
-        | { ok?: boolean }
+        | { ok?: boolean; error?: string; fields?: { email?: string } }
         | null;
-      if (!response.ok || !result?.ok) throw new Error("Newsletter submit failed");
+      if (!response.ok || !result?.ok) {
+        message = result?.fields?.email || result?.error || message;
+        throw new Error("Newsletter submit failed");
+      }
       guard.succeeded();
       trackFormSuccess(FORM_NAMES.newsletter, { email: String(data.get("field3d8246-7e") || "") });
       formEl.reset();
       setStatus("success");
     } catch {
       guard.failed();
+      setErrorMessage(message);
       setStatus("error");
     }
   }
@@ -81,7 +91,7 @@ export function SiteFooterNewsletter() {
       ) : null}
       {status === "error" ? (
         <p className={styles.newsletterStatus} role="alert">
-          Something went wrong. Please try again.
+          {errorMessage}
         </p>
       ) : null}
     </form>
