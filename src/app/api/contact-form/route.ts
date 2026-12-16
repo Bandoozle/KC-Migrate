@@ -1,7 +1,11 @@
 import { after, NextResponse } from "next/server";
 import { RATE_LIMITS, rateLimited } from "@/lib/rate-limit";
-import { clientIp, filledTooFast, hashIp, turnstilePassed } from "@/lib/forms/spam";
+import { canonicalEmail, isValidEmail } from "@/lib/forms/email-address";
+import { FORM_LIMITS, withinLimit } from "@/lib/forms/limits";
+import { logRejection } from "@/lib/forms/log";
+import { clientIp, filledTooFast, hashIp } from "@/lib/forms/spam";
 import { processSubmission } from "@/lib/forms/submit";
+import { verifyTurnstile } from "@/lib/forms/turnstile";
 import {
   getKadenceForm,
   isKadenceFormKey,
@@ -20,10 +24,6 @@ type ValidationError = {
 function clean(value: FormDataEntryValue | null): string {
   if (typeof value !== "string") return "";
   return value.trim();
-}
-
-function isValidEmail(value: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 }
 
 function validateForm(
@@ -86,6 +86,14 @@ function failure(error: string, status: number) {
 }
 
 const GENERIC_FAILURE = "Unable to send your message right now.";
+const TOO_MANY = "Too many requests. Please wait a moment and try again.";
+
+function tooMany(retryAfterSeconds: number) {
+  return NextResponse.json(
+    { ok: false, error: TOO_MANY },
+    { status: 429, headers: { "Retry-After": String(retryAfterSeconds) } },
+  );
+}
 
 /**
  * Contact (Kadence form 11283) and newsletter (11281) submissions.
@@ -95,33 +103,59 @@ const GENERIC_FAILURE = "Unable to send your message right now.";
  * environment variables this is the WordPress relay it always was.
  */
 export async function POST(request: Request) {
+  const ip = clientIp(request);
   const limited = rateLimited(request, RATE_LIMITS.lead);
-  if (limited) return limited;
+  if (limited) {
+    logRejection("rate_limited_instance", { status: 429, ip });
+    return limited;
+  }
 
   let incoming: FormData;
   try {
     incoming = await request.formData();
   } catch {
+    logRejection("invalid_body", { status: 400, ip });
     return failure("Invalid form submission.", 400);
   }
 
   const formKeyRaw = clean(incoming.get("formKey"));
-  if (!isKadenceFormKey(formKeyRaw)) return failure("Unknown form.", 400);
+  if (!isKadenceFormKey(formKeyRaw)) {
+    logRejection("unknown_form", { status: 400, ip });
+    return failure("Unknown form.", 400);
+  }
 
   const formKey = formKeyRaw as KadenceFormKey;
   const form = getKadenceForm(formKey);
+  if (ip && !(await withinLimit(FORM_LIMITS.attemptsPerIp, ip))) {
+    logRejection("rate_limited_ip", { status: 429, ip, form: formKey });
+    return tooMany(600);
+  }
+
   const validated = validateForm(form, incoming);
   if (!validated.ok) {
+    logRejection("invalid_fields", { status: 400, ip, form: formKey, fields: Object.keys(validated.fields ?? {}) });
     return NextResponse.json(validated, { status: 400 });
   }
 
-  if (clean(incoming.get("_kosick_hp")) || filledTooFast(incoming.get("_kosick_elapsed"))) {
+  const honeypot = Boolean(clean(incoming.get("_kosick_hp")));
+  if (honeypot || filledTooFast(incoming.get("_kosick_elapsed"))) {
+    logRejection(honeypot ? "honeypot" : "too_fast", { status: 400, ip, form: formKey });
     return failure(GENERIC_FAILURE, 400);
   }
 
-  const ip = clientIp(request);
-  if (!(await turnstilePassed(incoming.get("cf-turnstile-response"), ip))) {
-    return failure("Please complete the security check and try again.", 400);
+  const human = await verifyTurnstile(incoming.get("cf-turnstile-response"), { ip, action: formKey, request });
+  if (!human.ok) {
+    logRejection(human.reason, { status: human.status, ip, form: formKey, codes: human.codes });
+    return failure(
+      human.status === 503 ? GENERIC_FAILURE : "Please complete the security check and try again.",
+      human.status,
+    );
+  }
+
+  // After the security check, so nobody can use up a stranger's limit without passing it
+  if (!(await withinLimit(FORM_LIMITS.submissionsPerEmail, canonicalEmail(validated.values.email)))) {
+    logRejection("rate_limited_email", { status: 429, ip, form: formKey });
+    return tooMany(3600);
   }
 
   const outcome = await processSubmission({
@@ -133,10 +167,8 @@ export async function POST(request: Request) {
   });
 
   if (outcome.status === "rate_limited") {
-    return NextResponse.json(
-      { ok: false, error: "Too many requests. Please wait a moment and try again." },
-      { status: 429, headers: { "Retry-After": "600" } },
-    );
+    logRejection("rate_limited_ip_stored", { status: 429, ip, form: formKey });
+    return tooMany(600);
   }
   if (outcome.status === "failed") {
     return failure(

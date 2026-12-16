@@ -1,4 +1,5 @@
-// Contact and newsletter API against local mocks of Supabase (PostgREST), Resend,
+// Contact and newsletter API against local mocks of Supabase (PostgREST; the rate limit function
+// is the real migration running in PGlite), Resend,
 // Cloudflare Turnstile and the WordPress Kadence relay. Nothing leaves this machine:
 // WORDPRESS_URL always points at the mock, so no real form, inbox or database is touched.
 //
@@ -7,6 +8,7 @@
 // Starts its own production server per configuration on port 3108 (mock on 3199).
 import { spawn } from "node:child_process";
 import { createHmac, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
@@ -15,6 +17,16 @@ const APP_PORT = 3108;
 const MOCK = `http://127.0.0.1:${MOCK_PORT}`;
 const APP = `http://127.0.0.1:${APP_PORT}`;
 const ROOT = path.resolve(import.meta.dirname, "../..");
+
+// The real form_rate_limit_hit function; Supabase's roles and pg_cron are stubbed
+const { PGlite } = await import("@electric-sql/pglite");
+const pg = new PGlite();
+await pg.exec(`
+  create role anon; create role authenticated; create role service_role;
+  create schema cron;
+  create function cron.schedule(name text, spec text, command text) returns bigint language sql as 'select 1::bigint';
+`);
+await pg.exec(fs.readFileSync(path.join(ROOT, "supabase/migrations/20261216120000_form_rate_limits.sql"), "utf8"));
 
 // ---------------------------------------------------------------- mock services
 const TABLES = ["contact_submissions", "newsletter_signups"];
@@ -27,8 +39,9 @@ function reset() {
     relays: [],
     turnstile: [],
     wp: "ok", // ok | rejected | unreachable
-    resend: "ok", // ok | fail | fail-except-alerts
+    resend: "ok", // ok | fail | fail-except-alerts | reject-bad-reply-to
     db: "ok", // ok | down
+    limiter: "ok", // ok | missing (migration not applied)
   };
 }
 reset();
@@ -78,6 +91,14 @@ const mock = http.createServer(async (req, res) => {
 
   if (url.pathname === "/__state") return send(res, 200, state);
 
+  if (url.pathname === "/rest/v1/rpc/form_rate_limit_hit") {
+    if (state.db === "down") return send(res, 503, { message: "down" });
+    if (state.limiter === "missing") return send(res, 404, { code: "PGRST202", message: "function not found" });
+    const { p_key, p_window_seconds } = JSON.parse(raw.toString());
+    const { rows } = await pg.query("select public.form_rate_limit_hit($1, $2) as hits", [p_key, p_window_seconds]);
+    return send(res, 200, rows[0].hits);
+  }
+
   const rest = url.pathname.match(/^\/rest\/v1\/(\w+)$/);
   if (rest) {
     const table = rest[1];
@@ -119,6 +140,9 @@ const mock = http.createServer(async (req, res) => {
     if (req.headers.authorization !== "Bearer test-resend") return send(res, 401, { message: "bad key" });
     const email = JSON.parse(raw.toString());
     const alert = email.subject.includes("Website form delivery failed");
+    if (state.resend === "reject-bad-reply-to" && email.reply_to?.includes("<")) {
+      return send(res, 422, { message: "invalid reply_to" });
+    }
     if (state.resend === "fail" || (state.resend === "fail-except-alerts" && !alert)) {
       return send(res, 500, { message: "mock failure" });
     }
@@ -132,8 +156,15 @@ const mock = http.createServer(async (req, res) => {
 
   if (url.pathname === "/siteverify" && req.method === "POST") {
     const form = new URLSearchParams(raw.toString());
-    state.turnstile.push({ secret: form.get("secret"), response: form.get("response") });
-    return send(res, 200, { success: form.get("secret") === "test-turnstile" && form.get("response") === "good-token" });
+    const token = form.get("response") || "";
+    state.turnstile.push({ secret: form.get("secret"), response: token });
+    if (form.get("secret") !== "test-turnstile") return send(res, 200, { success: false, "error-codes": ["invalid-input-secret"] });
+    const [kind, action, hostname] = token.split(":");
+    if (kind === "expired") return send(res, 200, { success: false, "error-codes": ["timeout-or-duplicate"] });
+    if (kind === "outage") return send(res, 500, "not json");
+    if (kind !== "ok") return send(res, 200, { success: false, "error-codes": ["invalid-input-response"] });
+    // Deliberately accepts a repeat, as Cloudflare can when two requests race
+    return send(res, 200, { success: true, action, hostname });
   }
 
   if (url.pathname === "/wp-admin/admin-ajax.php" && req.method === "POST") {
@@ -162,10 +193,13 @@ const FORM_VARS = [
   "SUPABASE_URL", "SUPABASE_SECRET_KEY", "IP_HASH_SECRET", "CRON_SECRET", "FORMS_EMAIL", "RESEND_API_KEY",
   "FORMS_RESEND_API_URL", "FORMS_FROM", "FORMS_NOTIFY_TO", "FORMS_NOTIFY_BCC", "FORMS_TEST_TO", "FORMS_ALERT_TO",
   "FORMS_WORDPRESS_RELAY", "TURNSTILE_SECRET_KEY", "FORMS_TURNSTILE_VERIFY_URL",
+  "NEXT_PUBLIC_TURNSTILE_SITE_KEY", "VERCEL_ENV", "CHAT_LEADS_EMAIL",
 ];
 
 let app = null;
-async function startApp(env) {
+async function startApp(env, { keepLimits = false } = {}) {
+  // Each configuration starts with fresh limit counters
+  if (!keepLimits) await pg.exec("delete from public.form_rate_limits");
   const childEnv = { ...process.env };
   for (const name of FORM_VARS) delete childEnv[name];
   app = spawn(process.execPath, [path.join(ROOT, "node_modules/next/dist/bin/next"), "start", "-p", String(APP_PORT)], {
@@ -224,8 +258,13 @@ function contactForm(overrides = {}) {
   if (overrides.elapsed !== null) fd.set("_kosick_elapsed", String(overrides.elapsed ?? 8000));
   fd.set("_kosick_submission", overrides.id ?? randomUUID());
   if (overrides.source !== null) fd.set("_kosick_source", overrides.source ?? "/contact/");
-  if (overrides.token) fd.set("cf-turnstile-response", overrides.token);
+  if (overrides.token) fd.set("cf-turnstile-response", token(overrides.token, "contact"));
   return fd;
+}
+
+/** "good-token" becomes a fresh token solved for this form on the server under test. */
+function token(value, action, hostname = "127.0.0.1") {
+  return value === "good-token" ? `ok:${action}:${hostname}:${randomUUID()}` : value;
 }
 
 function newsletterForm(overrides = {}) {
@@ -236,7 +275,7 @@ function newsletterForm(overrides = {}) {
   fd.set("_kosick_elapsed", "6000");
   fd.set("_kosick_submission", overrides.id ?? randomUUID());
   fd.set("_kosick_source", overrides.source ?? "/services/");
-  if (overrides.token) fd.set("cf-turnstile-response", overrides.token);
+  if (overrides.token) fd.set("cf-turnstile-response", token(overrides.token, "newsletter"));
   return fd;
 }
 
@@ -372,7 +411,8 @@ try {
   check("source_path: newsletter on the home page → /", source === "/", String(source));
 
   setMock({ db: "down", wp: "unreachable" });
-  r = await post(contactForm());
+  // A new address: the suite has used the default one up to its hourly limit by now
+  r = await post(contactForm({ email: "outage@example.test" }));
   check("Supabase down + WordPress down (email off) → 502", r.status === 502);
   setMock({ db: "ok", wp: "ok" });
   await stopApp();
@@ -503,6 +543,152 @@ try {
     row.notification_id === nNotification?.id && row.autoresponse_id === nAutoresponse?.id);
   check("Test mode with relay off: nothing sent to WordPress", s.relays.length === 0);
   await stopApp();
+
+  // 5. Abuse attempts straight at the API, with the production rules
+  console.log("\n# Production: direct API bypass, tokens, limits");
+  reset();
+  await pg.exec("delete from public.form_rate_limits");
+  const PROD = {
+    ...DIRECT,
+    FORMS_WORDPRESS_RELAY: "off",
+    VERCEL_ENV: "production",
+    NEXT_PUBLIC_TURNSTILE_SITE_KEY: "test-site-key",
+  };
+  const good = (action = "newsletter", host = "www.kosick.com") => `ok:${action}:${host}:${randomUUID()}`;
+  const signup = (email, extra = {}) => newsletterForm({ email, token: good(), ...extra });
+  const settle = () => new Promise((res) => setTimeout(res, 800));
+  const rejected = async (name, fd, status = 400) => {
+    const before = (await mockState()).rows.newsletter_signups.length;
+    const res = await post(fd);
+    const after = await mockState();
+    check(name, res.status === status && after.rows.newsletter_signups.length === before && after.emails.length === 0, String(res.status));
+  };
+  await startApp(PROD);
+
+  const bare = new FormData();
+  bare.set("formKey", "newsletter");
+  bare.set("field3d8246-7e", "bot@example.test");
+  await rejected("Bypass: bare API call (no guard fields, no token) → rejected", bare);
+  await rejected("Bypass: faked fill time, no token → rejected", newsletterForm({ email: "bot@example.test" }));
+  await rejected("Invalid token → rejected", newsletterForm({ email: "bot@example.test", token: "forged" }));
+  await rejected("Expired token → rejected", newsletterForm({ email: "bot@example.test", token: "expired" }));
+  await rejected("Token over 2048 characters → rejected", newsletterForm({ email: "bot@example.test", token: "x".repeat(3000) }));
+  await rejected("Token solved on another hostname → rejected", newsletterForm({ email: "bot@example.test", token: good("newsletter", "evil.example") }));
+  await rejected("Token solved on a vercel.app host, against production → rejected", newsletterForm({ email: "bot@example.test", token: good("newsletter", "kc-migrate.vercel.app") }));
+  await rejected("Token solved for the contact form, used on the newsletter → rejected", newsletterForm({ email: "bot@example.test", token: good("contact") }));
+  await rejected("Cloudflare unreachable → 503, nothing accepted", newsletterForm({ email: "bot@example.test", token: "outage" }), 503);
+  await rejected("Malformed address → rejected", signup("x<y>@example.test"));
+
+  const once = good();
+  let r1 = await post(signup("real@example.test", { token: once }));
+  await waitFor((st) => st.emails.length >= 2);
+  s = await mockState();
+  check("Legitimate signup: stored, notification and confirmation sent",
+    r1.status === 200 && s.rows.newsletter_signups.length === 1 && s.emails.length === 2 &&
+    s.emails[0].reply_to === "real@example.test" && s.emails[1].to[0] === "real@example.test", `${r1.status} ${s.emails.length}`);
+  r = await post(signup("other@example.test", { token: once }));
+  s = await mockState();
+  check("Replayed token → rejected even though the mock verifier accepts it again", r.status === 400 && s.rows.newsletter_signups.length === 1, String(r.status));
+
+  r = await post(contactForm({ token: good("contact"), email: "lead@example.test" }));
+  await waitFor((st) => st.emails.length >= 4);
+  s = await mockState();
+  check("Legitimate contact submission: stored, both emails, /thanks/",
+    r.status === 200 && r.body?.redirect === "/thanks/" && s.rows.contact_submissions.length === 1 && s.emails.length === 4);
+
+  let sent = s.emails.length;
+  await post(signup("Kel.Lex+a@gmail.com"));
+  await waitFor((st) => st.emails.length >= sent + 2);
+  r = await post(signup("k.e.l.l.e.x@googlemail.com"));
+  await settle();
+  s = await mockState();
+  const [firstGmail, variant] = s.rows.newsletter_signups.slice(-2);
+  check("Gmail variant: stored but not announced or confirmed again",
+    r.status === 200 && s.emails.length === sent + 2 && variant.notification_status === "skipped", `${s.emails.length - sent}`);
+  check("Gmail variant: both rows keep the address as typed",
+    firstGmail.email === "Kel.Lex+a@gmail.com" && variant.email === "k.e.l.l.e.x@googlemail.com");
+
+  sent = s.emails.length;
+  for (const email of ["c.ap@gmail.com", "ca.p@gmail.com", "cap+x@gmail.com"]) await post(contactForm({ token: good("contact"), email }));
+  await settle();
+  s = await mockState();
+  check("Gmail variants share the 2-per-day confirmation limit",
+    s.emails.slice(sent).filter((e) => e.subject === "Kosick Communications Ltd. Contact").length === 2 &&
+    s.emails.slice(sent).filter((e) => e.subject === "Kosick Communications Ltd. contact").length === 3);
+
+  await settle();
+  const keys = (await pg.query("select key from public.form_rate_limits")).rows.map((x) => x.key);
+  check("Limit keys hold no address, IP or token", keys.length > 0 && keys.every((k) => /^production:[a-z-]+:[0-9a-f]{64}$/.test(k)));
+
+  // Persistent per-IP limit: counts survive a new instance
+  const flooder = "203.0.113.200";
+  for (let i = 0; i < 5; i += 1) await post(newsletterForm({ email: "flood@example.test" }), flooder);
+  await stopApp();
+  await startApp(PROD, { keepLimits: true });
+  const statuses = [];
+  for (let i = 0; i < 5; i += 1) statuses.push((await post(newsletterForm({ email: "flood@example.test" }), flooder)).status);
+  r = await post(signup("flood@example.test"), flooder);
+  check("Cross-instance limit: the 11th attempt is refused after a restart, even with a good token",
+    statuses.every((x) => x === 400) && r.status === 429, `${statuses.join(",")} then ${r.status}`);
+
+  // Daily ceiling on confirmations
+  await pg.exec("update public.form_rate_limits set hits = 30 where key like 'production:autoresponse-total:%'");
+  sent = (await mockState()).emails.length;
+  r = await post(signup("capped@example.test"));
+  await settle();
+  s = await mockState();
+  check("Daily cap reached: signup accepted and announced, no confirmation email",
+    r.status === 200 && s.emails.length === sent + 1 && s.emails.at(-1).to[0] === "info@kosick.com");
+
+  setMock({ limiter: "missing" });
+  r = await post(signup("premigration@example.test"));
+  check("Migration not applied yet → legitimate signups still work", r.status === 200, String(r.status));
+  const local = "203.0.113.201";
+  const fallback = [];
+  for (let i = 0; i < 6; i += 1) fallback.push((await post(newsletterForm({ email: "f@example.test" }), local)).status);
+  check("…and the per-instance limit still applies", fallback.at(-1) === 429, fallback.join(","));
+  setMock({ limiter: "ok" });
+
+  // A stored row with an address the provider refuses (as in the 16 Dec incident) still notifies and alerts
+  setMock({ resend: "reject-bad-reply-to" });
+  const stuck = (notification_attempts) => ({
+    id: randomUUID(), created_at: new Date(Date.now() - 3 * 60_000).toISOString(), idempotency_key: randomUUID(),
+    email: "a<b>@example.test", notification_status: "failed", notification_attempts, wordpress_relay_status: "off",
+  });
+  state.rows.newsletter_signups.push(stuck(4));
+  sent = state.emails.length;
+  r = await retry("Bearer test-cron");
+  check("Stored bad address: notification sends, without a Reply-To", r.body?.notificationsSent === 1 && !state.emails.at(-1).reply_to, JSON.stringify(r.body));
+  setMock({ resend: "fail-except-alerts" });
+  state.rows.newsletter_signups.push(stuck(4));
+  r = await retry("Bearer test-cron");
+  const failureAlert = state.emails.at(-1);
+  check("Failure alert goes to info@ with no Reply-To from the submission",
+    r.body?.alerts === 1 && failureAlert.subject === "Website form delivery failed: newsletter" && failureAlert.to[0] === "info@kosick.com" && !failureAlert.reply_to);
+  setMock({ resend: "ok" });
+  await stopApp();
+
+  // 6. Production with Turnstile missing or wrong: closed
+  console.log("\n# Production fails closed");
+  const broken = [
+    ["no keys at all", { TURNSTILE_SECRET_KEY: "", NEXT_PUBLIC_TURNSTILE_SITE_KEY: "" }],
+    ["secret missing", { TURNSTILE_SECRET_KEY: "" }],
+    ["site key missing", { NEXT_PUBLIC_TURNSTILE_SITE_KEY: "" }],
+    ["Cloudflare's test secret", { TURNSTILE_SECRET_KEY: "1x0000000000000000000000000000000AA" }],
+    ["Cloudflare's test site key", { NEXT_PUBLIC_TURNSTILE_SITE_KEY: "1x00000000000000000000AA" }],
+    ["a secret Cloudflare rejects", { TURNSTILE_SECRET_KEY: "wrong-secret" }],
+  ];
+  for (const [label, override] of broken) {
+    reset();
+    await startApp({ ...PROD, ...override });
+    const a = await post(signup("real@example.test"));
+    const b = await post(contactForm({ token: good("contact") }));
+    s = await mockState();
+    check(`Production, ${label}: both forms 503, nothing stored or sent`,
+      a.status === 503 && b.status === 503 && s.emails.length === 0 &&
+      s.rows.newsletter_signups.length === 0 && s.rows.contact_submissions.length === 0, `${a.status}/${b.status}`);
+    await stopApp();
+  }
 } finally {
   await stopApp();
   mock.close();

@@ -135,7 +135,11 @@ export async function updateRow(
  * Calls a Postgres function through PostgREST (`POST /rest/v1/rpc/<name>`). Returns its JSON
  * result, or null when the database could not be reached or the call failed.
  */
-export async function callRpc<T>(name: string, args: Record<string, unknown>): Promise<T | null> {
+export async function callRpc<T>(
+  name: string,
+  args: Record<string, unknown>,
+  timeoutMs: number = TIMEOUT_MS,
+): Promise<T | null> {
   const config = supabaseConfig();
   if (!config) return null;
   try {
@@ -143,7 +147,7 @@ export async function callRpc<T>(name: string, args: Record<string, unknown>): P
       method: "POST",
       headers: headers(config.key),
       body: JSON.stringify(args),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
       cache: "no-store",
     });
     if (!response.ok) {

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { emailMode, mailSettings, resendConfig, wordpressRelayEnabled } from "@/lib/forms/config";
 import { autoresponseEmail, notificationEmail, sendEmail, type FormKind } from "@/lib/forms/email";
+import { canonicalEmail } from "@/lib/forms/email-address";
+import { FORM_LIMITS, withinLimit } from "@/lib/forms/limits";
 import {
   countRows,
   findByIdempotencyKey,
@@ -32,7 +34,7 @@ export const TABLES: Record<FormKind, FormTable> = {
 export const LIMITS = {
   submissionsPerIp: 5,
   ipWindowMs: 10 * 60_000,
-  autoresponsesPerRecipient: 2,
+  autoresponsesPerRecipient: FORM_LIMITS.autoresponsesPerEmail.limit,
   recipientWindowMs: 24 * 60 * 60_000,
   newsletterRepeatWindowMs: 24 * 60 * 60_000,
   maxAttempts: 5,
@@ -79,27 +81,25 @@ function errorText(...errors: (string | null | undefined)[]): string | null {
   return text ? text.slice(0, 500) : null;
 }
 
-// Per-instance fallback for the auto-response limit when nothing is stored
-const recentAutoresponses = new Map<string, number[]>();
-
-function underLocalRecipientLimit(email: string): boolean {
-  const now = Date.now();
-  const key = email.toLowerCase();
-  const sent = (recentAutoresponses.get(key) || []).filter((at) => now - at < LIMITS.recipientWindowMs);
-  if (sent.length >= LIMITS.autoresponsesPerRecipient) return false;
-  if (recentAutoresponses.size > 5_000) recentAutoresponses.clear();
-  recentAutoresponses.set(key, [...sent, now]);
-  return true;
-}
-
-async function underRecipientLimit(email: string): Promise<boolean> {
-  if (!storeEnabled()) return underLocalRecipientLimit(email);
+/** Confirmation emails already recorded as sent to this exact address; true when unknown. */
+async function underRecordedLimit(email: string): Promise<boolean> {
+  if (!storeEnabled()) return true;
   const filter = `email_normalized=eq.${encodeURIComponent(email.toLowerCase())}&autoresponse_status=eq.sent&created_at=gt.${sinceIso(LIMITS.recipientWindowMs)}`;
   const counts = await Promise.all(Object.values(TABLES).map((table) => countRows(table, filter)));
   const known = counts.filter((count): count is number => count !== null);
-  // If the count is unavailable, fall back to this instance's memory rather than skipping the limit
-  if (known.length < counts.length) return underLocalRecipientLimit(email);
   return known.reduce((sum, count) => sum + count, 0) < LIMITS.autoresponsesPerRecipient;
+}
+
+/**
+ * A confirmation goes to an address anyone can type, so it is capped per mailbox (Gmail variants
+ * count as one) and in total per day.
+ */
+async function mayAutorespond(email: string): Promise<boolean> {
+  if (!(await underRecordedLimit(email))) return false;
+  if (!(await withinLimit(FORM_LIMITS.autoresponsesPerEmail, canonicalEmail(email)))) return false;
+  if (await withinLimit(FORM_LIMITS.autoresponsesTotal, "all")) return true;
+  console.warn("[forms] daily confirmation email cap reached; not sending");
+  return false;
 }
 
 export async function processSubmission(input: SubmissionInput): Promise<SubmissionOutcome> {
@@ -146,7 +146,9 @@ export async function processSubmission(input: SubmissionInput): Promise<Submiss
       table,
       `email_normalized=eq.${encodeURIComponent(values.email.toLowerCase())}&created_at=gt.${sinceIso(LIMITS.newsletterRepeatWindowMs)}&id=neq.${row.id}`,
     );
-    repeat = (earlier ?? 0) > 0;
+    // The count matches the exact address; the limit also catches Gmail variants of it
+    const first = await withinLimit(FORM_LIMITS.newsletterSignup, canonicalEmail(values.email));
+    repeat = (earlier ?? 0) > 0 || !first;
   }
 
   // 2. Relay to WordPress
@@ -191,7 +193,7 @@ export async function processSubmission(input: SubmissionInput): Promise<Submiss
   const followUp =
     direct && !repeat
       ? async () => {
-          const allowed = await underRecipientLimit(values.email);
+          const allowed = await mayAutorespond(values.email);
           const result = allowed
             ? await sendEmail(autoresponseEmail(kind, values.email), `${table}:${row?.id ?? submissionId}:autoresponse`)
             : null;
@@ -227,7 +229,7 @@ async function alertGiveUp(kind: FormKind, row: StoredRow, what: string): Promis
   const sent = await sendEmail(
     {
       to: [mailSettings().alertTo],
-      replyTo: values.email || undefined,
+      // No Reply-To: an address the provider refuses must not also block the alert about it
       subject: `Website form delivery failed: ${kind}`,
       text: lines.join("\n"),
       html: lines.map((line) => `<p>${line.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</p>`).join("\n"),

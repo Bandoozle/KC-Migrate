@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { type FormEvent, useId, useState } from "react";
-import { useFormGuard } from "@/components/forms/useFormGuard";
+import { SECURITY_CHECK_MESSAGE, useFormGuard } from "@/components/forms/useFormGuard";
 import { FORM_NAMES, trackFormSuccess } from "@/lib/analytics/track";
 import { labelCase } from "@/lib/eyebrow";
 import type { KadenceFormDefinition } from "@/lib/wordpress/kadence-forms";
@@ -42,9 +42,13 @@ export function ContactForm({
 
     const data = new FormData(formEl);
     if (!data.get("formKey")) data.set("formKey", formKey);
-    guard.stamp(data);
-
     try {
+      if (!(await guard.stamp(data))) {
+        setErrorMessage(SECURITY_CHECK_MESSAGE);
+        setStatus("error");
+        return;
+      }
+
       const response = await fetch("/api/contact-form/", {
         method: "POST",
         body: data,

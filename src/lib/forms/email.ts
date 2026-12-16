@@ -1,4 +1,5 @@
 import { emailMode, mailSettings, resendConfig, type EmailMode } from "@/lib/forms/config";
+import { isValidEmail } from "@/lib/forms/email-address";
 import type { KadenceFormDefinition } from "@/lib/wordpress/kadence-forms";
 
 /**
@@ -67,7 +68,8 @@ export function notificationEmail(
   return {
     to: [notifyTo],
     bcc: notifyBcc ? [notifyBcc] : undefined,
-    replyTo: values.email || undefined,
+    // A stored address the provider would refuse stays in the body only, so the email still sends
+    replyTo: isValidEmail(values.email || "") ? values.email : undefined,
     subject: NOTIFICATION_SUBJECT[kind],
     html: rows
       .map((row) => `<p><strong>${escapeHtml(row.label)}:</strong> ${htmlLines(row.value)}</p>`)

@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createTokenGate } from "@/lib/forms/turnstile-gate";
 
 /**
  * Fields the form API checks before accepting a submission:
@@ -11,6 +12,10 @@ import { useCallback, useEffect, useRef } from "react";
  */
 const TURNSTILE_SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || "";
 const TURNSTILE_SCRIPT = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+/** Long enough for a visitor to tick the box if Cloudflare asks for it. */
+const TOKEN_WAIT_MS = 15_000;
+
+export const SECURITY_CHECK_MESSAGE = "Please complete the security check and try again.";
 
 type Turnstile = {
   render: (container: HTMLElement, options: Record<string, unknown>) => string;
@@ -57,6 +62,8 @@ export function useFormGuard(action: string) {
   const submissionId = useRef("");
   const container = useRef<HTMLDivElement>(null);
   const widgetId = useRef<string | null>(null);
+  const [gate] = useState(createTokenGate);
+  const renderWidget = useRef<() => void>(() => {});
 
   useEffect(() => {
     openedAt.current = Date.now();
@@ -66,37 +73,64 @@ export function useFormGuard(action: string) {
   useEffect(() => {
     if (!TURNSTILE_SITE_KEY || !container.current) return;
     let cancelled = false;
-    loadTurnstile()
-      .then((turnstile) => {
-        if (cancelled || !container.current) return;
-        // Managed widget that only appears when Cloudflare needs an interaction
-        widgetId.current = turnstile.render(container.current, {
-          sitekey: TURNSTILE_SITE_KEY,
-          action,
-          appearance: "interaction-only",
-        });
-      })
-      .catch(() => {
-        /* The API rejects the submission without a token and the form shows its error */
-      });
+    const render = () => {
+      loadTurnstile()
+        .then((turnstile) => {
+          if (cancelled || !container.current || widgetId.current) return;
+          // Managed widget that only appears when Cloudflare needs an interaction
+          widgetId.current = turnstile.render(container.current, {
+            sitekey: TURNSTILE_SITE_KEY,
+            // The server requires this to match the form it was asked to submit
+            action,
+            appearance: "interaction-only",
+            callback: (token: string) => gate.set(token),
+            "expired-callback": () => gate.clear(),
+            "error-callback": () => gate.fail(),
+            "timeout-callback": () => {
+              gate.clear();
+              if (widgetId.current) window.turnstile?.reset(widgetId.current);
+            },
+          });
+        })
+        // The submit reports it, and tries loading again
+        .catch(() => gate.fail());
+    };
+    renderWidget.current = render;
+    render();
     return () => {
       cancelled = true;
+      gate.clear();
       if (widgetId.current) window.turnstile?.remove(widgetId.current);
       widgetId.current = null;
     };
-  }, [action]);
+  }, [action, gate]);
 
+  /** A token is single-use: every attempt the server saw needs a new one. */
   const resetChallenge = useCallback(() => {
+    gate.clear();
     if (widgetId.current) window.turnstile?.reset(widgetId.current);
-  }, []);
+  }, [gate]);
 
-  /** Adds the guard fields to a submission. */
-  const stamp = useCallback((data: FormData) => {
-    if (!submissionId.current) submissionId.current = newSubmissionId();
-    data.set("_kosick_submission", submissionId.current);
-    data.set("_kosick_elapsed", String(Date.now() - openedAt.current));
-    data.set("_kosick_source", window.location.pathname);
-  }, []);
+  /**
+   * Adds the guard fields to a submission, waiting for a security token when Turnstile is on.
+   * False when no token arrived: show SECURITY_CHECK_MESSAGE and do not send.
+   */
+  const stamp = useCallback(
+    async (data: FormData): Promise<boolean> => {
+      if (TURNSTILE_SITE_KEY) {
+        if (!widgetId.current) renderWidget.current();
+        const token = await gate.wait(TOKEN_WAIT_MS, resetChallenge);
+        if (!token) return false;
+        data.set("cf-turnstile-response", token);
+      }
+      if (!submissionId.current) submissionId.current = newSubmissionId();
+      data.set("_kosick_submission", submissionId.current);
+      data.set("_kosick_elapsed", String(Date.now() - openedAt.current));
+      data.set("_kosick_source", window.location.pathname);
+      return true;
+    },
+    [gate, resetChallenge],
+  );
 
   /** After success the form instance can submit again, as a new submission. */
   const succeeded = useCallback(() => {
