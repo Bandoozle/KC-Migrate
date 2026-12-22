@@ -23,11 +23,12 @@ const OPENING = {
   second: { src: `${UPLOADS}/2026/06/billboard-2.jpg`, alt: "A second Arc’teryx Veilance shelter poster beside an Arc’teryx store" },
 };
 
+/* Cropped to the 1428:1064 frame this slot was built for (the Blue Heating & Cooling billboard used it before) */
 const BILLBOARD = {
-  src: "/images/outdoor/billboard-showcase.png",
-  alt: "A Blue Heating & Cooling Trane high-efficiency furnace billboard against a clear sky",
-  width: 1428,
-  height: 1064,
+  src: "/images/outdoor/mavi-canada-place-billboard.jpg",
+  alt: "Mavi jeans campaign on a large digital billboard above the Canada Place entrance in Vancouver",
+  width: 923,
+  height: 688,
 };
 
 const SUPERBOARD = {
